@@ -15,6 +15,7 @@ struct NetConn { CURL *h; };
 static u32 *soc_buf;
 static volatile bool *quitp;
 
+
 typedef struct { NetReq *r; } Prog;
 
 bool net_init(volatile bool *quit_flag)
@@ -24,7 +25,8 @@ bool net_init(volatile bool *quit_flag)
 	if (!soc_buf || R_FAILED(socInit(soc_buf, SOC_SIZE)))
 		return false;
 	sslcInit(0); // mbedTLS gets its entropy from sslcGenerateRandomData
-	return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+	if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return false;
+	return true;
 }
 
 void net_exit(void)
@@ -107,6 +109,7 @@ int net_do(NetConn *c, NetReq *r)
 	curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_write);
 	curl_easy_setopt(h, CURLOPT_WRITEDATA, r);
 	curl_easy_setopt(h, CURLOPT_URL, r->url);
+	curl_easy_setopt(h, CURLOPT_TCP_NODELAY, 1L);
 
 	struct curl_slist *hdr = NULL;
 	if (r->post_json) {

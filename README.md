@@ -25,7 +25,9 @@ Everything you download shows up straight away in **Anemone3DS**.
 |---|---|
 | 🌍 **Two theme sites in one** | Themezer (the default, with the most features) and Theme Plaza. Switch with the **TZ / Plaza** button next to the tabs. |
 | 🎨 **Find exactly what you want** | Themes, splash screens and badge sets with the same filters as Themezer's website: sort, tags, colours, BGM, custom cursor, sounds, layout types and more. Tap a filter to see all its choices at once, pick several tags together and search every tag (adult tags too when your account shows adult content). |
-| 🪄 **Install themes in the app** | Tap **Install** on a theme and it goes straight onto your HOME Menu, no Anemone3DS needed. |
+| 🪄 **Install in the app** | Tap **Install** and a theme goes straight onto your HOME Menu (with or without its music), or a splash becomes your Luma3DS boot splash. No Anemone3DS needed. |
+| 🔀 **Theme shuffle** | Pick 2–10 downloaded themes and install them as a HOME Menu shuffle. |
+| 📂 **Your downloads** | Themes, splashes and badges in separate tabs, sorted how you like, favorites on top, with each theme's icon and smooth touch scrolling. |
 | ⬇️ **Download queue** | Pick as many items as you like. They download one after another with a progress bar. |
 | 🎵 **Hear before you install** | Play a theme's **background music** and try its **sound effects** (cursor, opening apps, folders…) before downloading. |
 | 🖼️ **Full-screen preview** | See any theme exactly as it looks on both screens. |
@@ -94,8 +96,12 @@ It checks GitHub when it starts and tells you when a new version is out. No FTP 
 1. **Browse.** Use the tabs at the top for Themes, Splashes and Badge Sets. Move with the D-pad or tap a card.
 2. **Look closer.** Press **A** (or tap the selected card) to open its details. Listen to the BGM with **Y**, try the sounds with **L**, or see it full screen with **R**.
 3. **Download.** Press **A** on the details page. The item joins the queue, and you can keep browsing.
-4. **Apply it.** For a theme, tap **Install** on its details page. When it says *Theme installed*, press **START → Exit & apply theme**, then press **HOME** on the power menu that opens (the .3dsx version restarts the console instead). HOME is blocked until then, because HOME Menu only picks up a new theme after it restarts.
-   Splashes and badges (and themes too, if you prefer) are already in **Anemone3DS**'s lists.
+4. **Install it.** Tap **Install** on the details page (or in **Menu → Downloaded**) and choose with or without music. When it says *Theme installed*, tap **Apply now**: Themora closes and the power menu opens, press **HOME** there (the .3dsx version restarts the console instead). HOME is blocked until then, because HOME Menu only picks up a new theme after it restarts.
+   A splash installs to `/luma/` and shows the next time you turn on your 3DS. Everything you download also shows up in **Anemone3DS**.
+
+### Downloaded list
+
+**Menu → Downloaded** has a tab each for themes, splashes and badges (D-pad left/right). **L** changes the sort, **Y** installs, **R** adds a theme to the shuffle (then tap **Install shuffle**), **X** deletes. Drag with the stylus to scroll.
 
 ### Controls
 

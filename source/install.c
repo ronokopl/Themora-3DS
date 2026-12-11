@@ -1,6 +1,5 @@
-// Single-theme installer: writes a theme into the HOME Menu theme extdata and selects it.
-// Uses the publicly documented layout (3dbrew: Home Menu SaveData.dat, ThemeManage.bin,
-// BodyCache.bin, BgmCache.bin). Independent implementation.
+// Theme / shuffle / splash installer. Uses the publicly documented layout (3dbrew: Home Menu
+// SaveData.dat, ThemeManage.bin, BodyCache.bin, BodyCache_rd.bin, BgmCache*.bin). Independent implementation.
 #include "install.h"
 #include <minizip/unzip.h>
 #include <stdio.h>
@@ -10,6 +9,9 @@
 #include "store.h"
 
 ThemeInstall g_tinst;
+void tlog(const char *fmt, ...);   // main.c
+static u64 t_last;
+static void tstep(const char *what) { u64 t = osGetTime(); tlog("INSTALL %s %llu ms", what, t - t_last); t_last = t; }
 
 #define BODY_MAX 0x150000
 #define BGM_MAX 0x337000
@@ -22,12 +24,20 @@ static const u32 THEME_IDS[7] = { 0x2cc, 0x2cd, 0x2ce, 0x2ce, 0x2cf, 0x2d0, 0x2d
 
 static Thread th;
 static volatile bool running;
-static char zip_path[300];
+static char paths[SHUFFLE_MAX][300];
+static int npaths;
+static bool no_bgm;   // single theme: leave the music out
 
 static void fail(const char *m)
 {
 	snprintf(g_tinst.msg, sizeof g_tinst.msg, "%s", m);
 	g_tinst.state = TI_FAIL;
+}
+
+static void doing(const char *what)
+{
+	snprintf(g_tinst.what, sizeof g_tinst.what, "%s", what);
+	g_tinst.step++;
 }
 
 static void put32(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
@@ -48,7 +58,7 @@ static Result open_region_ext(FS_Archive *arc, const u32 *ids, int region)
 	return -1;
 }
 
-// Reads one zip entry (any folder depth not supported, same as the download check). NULL if missing.
+// Reads one zip entry (top level of the zip). NULL if missing.
 static u8 *zip_read(unzFile uz, const char *name, u32 max, u32 *size, bool *too_big)
 {
 	*size = 0;
@@ -78,21 +88,15 @@ static Result open_rw(FS_Archive arc, const char *name, u32 create_size, Handle 
 	return r;
 }
 
-// Writes data and zero-fills the rest of a fixed-size cache file (extdata files can't grow).
-static bool write_padded(Handle h, const u8 *data, u32 len, u32 total)
+// Writes data at an offset in one go (HOME Menu reads only as many bytes as ThemeManage.bin says).
+static bool write_at(FS_Archive arc, const char *name, u32 create_size, u32 off, const u8 *data, u32 len)
 {
-	static u8 zero[0x10000];
+	Handle h = 0;
+	if (R_FAILED(open_rw(arc, name, create_size, &h))) return false;
 	u32 n = 0;
-	u64 fsz = 0;
-	if (R_SUCCEEDED(FSFILE_GetSize(h, &fsz)) && fsz && fsz < total) total = (u32)fsz;
-	if (len > total) return false;
-	if (len && (R_FAILED(FSFILE_Write(h, &n, 0, data, len, 0)) || n != len)) return false;
-	for (u32 o = len; o < total;) {
-		u32 want = total - o < sizeof zero ? total - o : sizeof zero;
-		if (R_FAILED(FSFILE_Write(h, &n, o, zero, want, 0)) || n != want) return false;
-		o += want;
-	}
-	return R_SUCCEEDED(FSFILE_Flush(h));
+	bool ok = !len || (R_SUCCEEDED(FSFILE_Write(h, &n, off, data, len, FS_WRITE_FLUSH)) && n == len);
+	FSFILE_Close(h);
+	return ok;
 }
 
 static void backup_savedata(const u8 *buf, u32 size)
@@ -106,26 +110,35 @@ static void backup_savedata(const u8 *buf, u32 size)
 	fclose(f);
 }
 
-static void install_thread(void *arg)
+typedef struct { u8 *body, *bgm; u32 body_size, bgm_size; } ThemeData;
+
+static bool read_theme(const char *path, ThemeData *t, bool skip_bgm)
 {
-	(void)arg;
-	u8 *body = NULL, *bgm = NULL, *save = NULL, *manage = NULL;
-	u32 body_size = 0, bgm_size = 0;
+	memset(t, 0, sizeof *t);
+	bool too_big = false;
+	unzFile uz = unzOpen64(path);
+	if (!uz) { fail("Couldn't open the theme zip"); return false; }
+	t->body = zip_read(uz, "body_LZ.bin", BODY_MAX, &t->body_size, &too_big);
+	if (!t->body) { unzClose(uz); fail(too_big ? "Theme body is too large for the HOME Menu" : "This zip has no body_LZ.bin"); return false; }
+	too_big = false;
+	if (!skip_bgm) t->bgm = zip_read(uz, "bgm.bcstm", BGM_MAX, &t->bgm_size, &too_big);
+	unzClose(uz);
+	if (too_big) { free(t->body); t->body = NULL; fail("Theme music is too large (over 3.3 MB) - the HOME Menu can't play it"); return false; }
+	return true;
+}
+
+static void theme_thread(void *arg)
+{
+	bool shuffle = arg != NULL;
+	u8 *save = NULL, *manage = NULL;
 	FS_Archive home = 0, theme = 0;
 	Handle h = 0;
-	bool too_big = false;
-
-	// ---- read the theme files from the zip
-	unzFile uz = unzOpen64(zip_path);
-	if (!uz) { fail("Couldn't open the theme zip"); goto out; }
-	body = zip_read(uz, "body_LZ.bin", BODY_MAX, &body_size, &too_big);
-	if (!body) { unzClose(uz); fail(too_big ? "Theme body is too large for the HOME Menu" : "This zip has no body_LZ.bin"); goto out; }
-	too_big = false;
-	bgm = zip_read(uz, "bgm.bcstm", BGM_MAX, &bgm_size, &too_big);
-	unzClose(uz);
-	if (too_big) { fail("Theme music is too large (over 3.3 MB) - the HOME Menu can't play it"); goto out; }
+	ThemeData td[SHUFFLE_MAX];
+	memset(td, 0, sizeof td);
+	t_last = osGetTime();
 
 	// ---- open HOME Menu + theme extdata for this console's region
+	doing("Opening the HOME Menu data...");
 	u8 region = 0xFF;
 	if (R_SUCCEEDED(cfguInit())) { CFGU_SecureInfoGetRegion(&region); cfguExit(); }
 	if (open_region_ext(&home, HOME_IDS, region) != 0) { fail("Couldn't open the HOME Menu data"); goto out; }
@@ -133,8 +146,6 @@ static void install_thread(void *arg)
 		fail("No theme data yet. In HOME Menu theme settings, pick any built-in theme once, then try again.");
 		goto out;
 	}
-
-	// ---- SaveData.dat: select the "custom" theme slot, turn shuffle off
 	if (R_FAILED(open_rw(home, "/SaveData.dat", 0, &h))) { fail("Couldn't open HOME Menu SaveData.dat"); goto out; }
 	u64 ssz = 0;
 	FSFILE_GetSize(h, &ssz);
@@ -142,78 +153,173 @@ static void install_thread(void *arg)
 	save = malloc(ssz);
 	u32 n = 0;
 	if (!save || R_FAILED(FSFILE_Read(h, &n, 0, save, ssz)) || n != ssz) { fail("Couldn't read SaveData.dat"); goto out; }
+	FSFILE_Close(h); h = 0;
 	backup_savedata(save, ssz);
-
-	// ---- theme files first, so a failure never leaves HOME Menu pointing at a half-written theme
-	FSFILE_Close(h); h = 0;
-	if (R_FAILED(open_rw(theme, "/BodyCache.bin", BODY_MAX, &h)) || !write_padded(h, body, body_size, BODY_MAX)) {
-		fail("Couldn't write BodyCache.bin");
-		goto out;
-	}
-	FSFILE_Close(h); h = 0;
-	if (R_FAILED(open_rw(theme, "/BgmCache.bin", BGM_MAX, &h)) || !write_padded(h, bgm, bgm_size, BGM_MAX)) {
-		fail("Couldn't write BgmCache.bin");
-		goto out;
-	}
-	FSFILE_Close(h); h = 0;
+	tstep("open extdata + SaveData");
 
 	manage = calloc(1, MANAGE_SIZE);
 	if (!manage) { fail("Out of memory"); goto out; }
-	if (R_FAILED(open_rw(theme, "/ThemeManage.bin", MANAGE_SIZE, &h))) { fail("Couldn't open ThemeManage.bin"); goto out; }
-	FSFILE_Read(h, &n, 0, manage, MANAGE_SIZE);
+	if (R_SUCCEEDED(open_rw(theme, "/ThemeManage.bin", MANAGE_SIZE, &h))) { FSFILE_Read(h, &n, 0, manage, MANAGE_SIZE); FSFILE_Close(h); h = 0; }
 	memset(manage, 0, 8);
 	manage[0] = 1;
-	put32(manage + 0x08, body_size);
-	put32(manage + 0x0C, bgm_size);
 	manage[0x10] = 0xFF;
 	manage[0x14] = 0x01;
 	manage[0x18] = 0xFF;
 	manage[0x1D] = 0x02;
-	memset(manage + 0x338, 0, 4);   // shuffle sizes
-	memset(manage + 0x340, 0, 4);
-	memset(manage + 0x360, 0, 4);
-	memset(manage + 0x368, 0, 4);
-	if (R_FAILED(FSFILE_Write(h, &n, 0, manage, MANAGE_SIZE, FS_WRITE_FLUSH)) || n != MANAGE_SIZE) { fail("Couldn't write ThemeManage.bin"); goto out; }
-	FSFILE_Close(h); h = 0;
+	memset(manage + 0x338, 0, 4 * SHUFFLE_MAX);   // shuffle body sizes
+	memset(manage + 0x360, 0, 4 * SHUFFLE_MAX);   // shuffle BGM sizes
 
-	// ---- finally point HOME Menu at it
+	// ---- theme files first, so a failure never leaves HOME Menu pointing at a half-written theme
 	memset(save + 0x13B8, 0, 8);        // current theme entry
-	save[0x13B8] = 0xFF;                // index: the extdata theme
-	save[0x13BD] = 3;                   // type: extdata (custom) theme
 	memset(save + 0x13C0, 0, 8 * 10);   // shuffle theme entries
 	memset(save + 0x1410, 0, 10);       // shuffle BGM flags
-	save[0x141B] = 0;                   // shuffle off
-	if (R_FAILED(open_rw(home, "/SaveData.dat", 0, &h)) ||
-	    R_FAILED(FSFILE_Write(h, &n, 0, save, ssz, FS_WRITE_FLUSH)) || n != ssz) {
-		fail("Couldn't write SaveData.dat");
-		goto out;
+	if (!shuffle) {
+		doing("Unpacking the theme...");
+		if (!read_theme(paths[0], &td[0], no_bgm)) goto out;
+		tstep("read zip");
+		doing("Writing the theme...");
+		if (!write_at(theme, "/BodyCache.bin", BODY_MAX, 0, td[0].body, td[0].body_size)) { fail("Couldn't write BodyCache.bin"); goto out; }
+		tstep("BodyCache");
+		doing(td[0].bgm_size ? "Writing the music..." : "No music...");
+		if (!write_at(theme, "/BgmCache.bin", BGM_MAX, 0, td[0].bgm, td[0].bgm_size)) { fail("Couldn't write BgmCache.bin"); goto out; }
+		tstep("BgmCache");
+		put32(manage + 0x08, td[0].body_size);
+		put32(manage + 0x0C, td[0].bgm_size);
+		save[0x13B8] = 0xFF;            // index: the extdata theme
+		save[0x13BD] = 3;               // type: extdata (custom) theme
+		save[0x141B] = 0;               // shuffle off
+	} else {
+		put32(manage + 0x08, 0);
+		put32(manage + 0x0C, 0);
+		for (int i = 0; i < npaths; i++) {
+			char w[64];
+			snprintf(w, sizeof w, "Theme %d of %d: unpacking...", i + 1, npaths);
+			doing(w);
+			if (!read_theme(paths[i], &td[i], false)) goto out;
+			snprintf(w, sizeof w, "Theme %d of %d: writing...", i + 1, npaths);
+			doing(w);
+			char bgm_name[32];
+			snprintf(bgm_name, sizeof bgm_name, "/BgmCache_%02d.bin", i);
+			if (!write_at(theme, "/BodyCache_rd.bin", BODY_MAX * SHUFFLE_MAX, BODY_MAX * i, td[i].body, td[i].body_size) ||
+			    !write_at(theme, bgm_name, BGM_MAX, 0, td[i].bgm, td[i].bgm_size)) {
+				fail("Couldn't write the shuffle theme data");
+				goto out;
+			}
+			put32(manage + 0x338 + 4 * i, td[i].body_size);
+			put32(manage + 0x360 + 4 * i, td[i].bgm_size);
+			save[0x13C0 + 8 * i] = i;         // index in the shuffle cache
+			save[0x13C0 + 8 * i + 5] = 3;     // type: extdata theme
+			save[0x1410 + i] = td[i].bgm_size ? 1 : 0;
+			free(td[i].body); free(td[i].bgm);
+			td[i].body = td[i].bgm = NULL;
+			tstep("shuffle theme");
+		}
+		save[0x141B] = 1;               // shuffle on
 	}
 
-	snprintf(g_tinst.msg, sizeof g_tinst.msg, "Theme installed");
+	doing("Finishing up...");
+	if (!write_at(theme, "/ThemeManage.bin", MANAGE_SIZE, 0, manage, MANAGE_SIZE)) { fail("Couldn't write ThemeManage.bin"); goto out; }
+	// ---- finally point HOME Menu at it
+	if (!write_at(home, "/SaveData.dat", 0, 0, save, ssz)) { fail("Couldn't write SaveData.dat"); goto out; }
+	tstep("ThemeManage + SaveData");
+	snprintf(g_tinst.msg, sizeof g_tinst.msg, shuffle ? "Shuffle installed" : "Theme installed");
 	g_tinst.state = TI_DONE;
 
 out:
 	if (h) FSFILE_Close(h);
 	if (home) FSUSER_CloseArchive(home);
 	if (theme) FSUSER_CloseArchive(theme);
-	free(body); free(bgm); free(save); free(manage);
+	for (int i = 0; i < SHUFFLE_MAX; i++) { free(td[i].body); free(td[i].bgm); }
+	free(save); free(manage);
+	running = false;
+}
+
+// Luma3DS shows sdmc:/luma/splash.bin (top) and splashbottom.bin (bottom) at boot.
+static bool write_file(const char *path, const u8 *d, u32 n)
+{
+	FILE *f = fopen(path, "wb");
+	if (!f) return false;
+	bool ok = fwrite(d, 1, n, f) == n;
+	fclose(f);
+	if (!ok) remove(path);
+	return ok;
+}
+
+static void splash_thread(void *arg)
+{
+	(void)arg;
+	u8 *top = NULL, *bot = NULL;
+	u32 tn = 0, bn = 0;
+	bool big = false;
+	t_last = osGetTime();
+	doing("Unpacking the splash...");
+	unzFile uz = unzOpen64(paths[0]);
+	if (!uz) { fail("Couldn't open the splash zip"); goto out; }
+	top = zip_read(uz, "splash.bin", 0x80000, &tn, &big);
+	bot = zip_read(uz, "splashbottom.bin", 0x80000, &bn, &big);
+	unzClose(uz);
+	if (!top && !bot) { fail("This zip has no splash.bin or splashbottom.bin"); goto out; }
+	doing("Writing to /luma/...");
+	mkdir("sdmc:/luma", 0777);
+	// a missing half is removed, so an old splash doesn't stay paired with the new one
+	if (top) { if (!write_file("sdmc:/luma/splash.bin", top, tn)) { fail("Couldn't write sdmc:/luma/splash.bin"); goto out; } }
+	else remove("sdmc:/luma/splash.bin");
+	if (bot) { if (!write_file("sdmc:/luma/splashbottom.bin", bot, bn)) { fail("Couldn't write sdmc:/luma/splashbottom.bin"); goto out; } }
+	else remove("sdmc:/luma/splashbottom.bin");
+	tstep("splash");
+	snprintf(g_tinst.msg, sizeof g_tinst.msg, "Splash installed");
+	g_tinst.state = TI_DONE;
+out:
+	free(top); free(bot);
 	running = false;
 }
 
 bool theme_install_busy(void) { return running; }
 
-void theme_install_start(const char *path, const char *hex)
+static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex, const char *name)
 {
 	if (running) return;
 	if (th) { threadJoin(th, U64_MAX); threadFree(th); th = NULL; }
-	snprintf(zip_path, sizeof zip_path, "%s", path);
+	g_tinst.job = job;
 	snprintf(g_tinst.hex, sizeof g_tinst.hex, "%s", hex ? hex : "");
-	g_tinst.msg[0] = 0;
+	snprintf(g_tinst.name, sizeof g_tinst.name, "%s", name ? name : "");
+	g_tinst.msg[0] = g_tinst.what[0] = 0;
+	g_tinst.step = 0;
+	g_tinst.steps = steps;
 	g_tinst.state = TI_BUSY;
-	aptSetHomeAllowed(false);   // never let HOME Menu run while its theme files are being written
+	if (job != TJ_SPLASH) aptSetHomeAllowed(false);   // never let HOME Menu run while its theme files are being written
 	running = true;
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	th = threadCreate(install_thread, NULL, 32 * 1024, prio + 2, -2, false);
-	if (!th) { running = false; fail("Couldn't start the installer"); aptSetHomeAllowed(true); }
+	th = threadCreate(fn, arg, 32 * 1024, prio - 1, -2, false);   // above the UI: it's short
+	if (!th) th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
+	if (!th) { running = false; fail("Couldn't start the installer"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
+}
+
+void theme_install_start(const char *path, const char *hex, const char *name, bool without_music)
+{
+	if (running) return;
+	no_bgm = without_music;
+	snprintf(paths[0], sizeof paths[0], "%s", path);
+	npaths = 1;
+	start(TJ_THEME, theme_thread, NULL, 5, hex, name);
+}
+
+void shuffle_install_start(const char *const *zip_paths, int n)
+{
+	if (running) return;
+	if (n > SHUFFLE_MAX) n = SHUFFLE_MAX;
+	for (int i = 0; i < n; i++) snprintf(paths[i], sizeof paths[i], "%s", zip_paths[i]);
+	npaths = n;
+	char name[48];
+	snprintf(name, sizeof name, "Shuffle: %d themes", n);
+	start(TJ_SHUFFLE, theme_thread, (void *)1, 2 + 2 * n, "", name);
+}
+
+void splash_install_start(const char *path, const char *hex, const char *name)
+{
+	if (running) return;
+	snprintf(paths[0], sizeof paths[0], "%s", path);
+	npaths = 1;
+	start(TJ_SPLASH, splash_thread, NULL, 2, hex, name);
 }

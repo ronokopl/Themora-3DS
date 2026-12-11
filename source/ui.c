@@ -278,6 +278,19 @@ void spinner(float x, float y, float r, u32 c)
 	}
 }
 
+// Repaints just a horizontal band of the background (used to cover list rows scrolled under a header).
+void background_band(float w, float h, float y0, float y1)
+{
+	rect(0, y0, w, y1 - y0, C_BG);
+	float pulse = 0.5f + 0.5f * sinf(g_time * 0.7f);
+	float gh = h * 0.55f;
+	if (y0 < gh) {
+		float e = y1 < gh ? y1 : gh;
+		u8 a0 = (u8)((34 + 14 * pulse) * (1 - y0 / gh)), a1 = (u8)((34 + 14 * pulse) * (1 - e / gh));
+		rect_grad_v(0, y0, w, e - y0, rgba(P_ACC, a0), rgba(P_ACC, a1));
+	}
+}
+
 void background(float w, float h)
 {
 	rect(0, 0, w, h, C_BG);

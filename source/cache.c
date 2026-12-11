@@ -112,3 +112,99 @@ void cache_put(const char *key, const u8 *data, size_t len)
 }
 
 size_t cache_used(void) { return used; }
+
+// ---------------------------------------------------------------- SD picture cache
+#include <dirent.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+#define DISK_MAX (96u << 20)
+static char ddir[128];
+static bool dready;
+
+static void dpath(const char *key, char *out, size_t cap)
+{
+	u32 h1 = hash(key), h2 = 5381;
+	for (const char *s = key; *s; s++) h2 = h2 * 33 + (u8)*s;
+	snprintf(out, cap, "%s/%08lx%08lx.bin", ddir, (unsigned long)h1, (unsigned long)h2);
+}
+
+void disk_cache_init(const char *dir)
+{
+	snprintf(ddir, sizeof ddir, "%s", dir);
+	mkdir(ddir, 0777);
+	// add up the size; past the limit start over (simple, and rare)
+	DIR *d = opendir(ddir);
+	if (!d) return;
+	size_t total = 0;
+	struct dirent *e;
+	char p[300];
+	while ((e = readdir(d))) {
+		struct stat st;
+		snprintf(p, sizeof p, "%s/%s", ddir, e->d_name);
+		if (e->d_name[0] != '.' && stat(p, &st) == 0) total += st.st_size;
+	}
+	closedir(d);
+	if (total > DISK_MAX) {
+		d = opendir(ddir);
+		if (d) {
+			while ((e = readdir(d))) {
+				if (e->d_name[0] == '.') continue;
+				snprintf(p, sizeof p, "%s/%s", ddir, e->d_name);
+				remove(p);
+			}
+			closedir(d);
+		}
+	}
+	dready = true;
+}
+
+bool disk_cache_has(const char *key)
+{
+	if (!dready) return false;
+	char p[160];
+	struct stat st;
+	dpath(key, p, sizeof p);
+	return stat(p, &st) == 0;
+}
+
+bool disk_cache_get(const char *key, u8 **data, size_t *len)
+{
+	if (!dready) return false;
+	char p[160];
+	dpath(key, p, sizeof p);
+	FILE *f = fopen(p, "rb");
+	if (!f) return false;
+	bool ok = false;
+	u16 kl = 0;
+	size_t klen = strlen(key);
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	char *k = malloc(klen + 1);
+	if (k && fread(&kl, 2, 1, f) == 1 && kl == klen && fread(k, 1, kl, f) == kl && !memcmp(k, key, kl) && sz > 2 + (long)kl) {
+		size_t n = sz - 2 - kl;
+		u8 *d = malloc(n + 1);
+		if (d && fread(d, 1, n, f) == n) { d[n] = 0; *data = d; *len = n; ok = true; }
+		else free(d);
+	}
+	free(k);
+	fclose(f);
+	return ok;
+}
+
+void disk_cache_put(const char *key, const u8 *data, size_t len)
+{
+	size_t kl = strlen(key);
+	if (!dready || !len || kl > 0xFFFF) return;
+	char p[160], tmp[170];
+	dpath(key, p, sizeof p);
+	snprintf(tmp, sizeof tmp, "%s.tmp", p);
+	FILE *f = fopen(tmp, "wb");
+	if (!f) return;
+	u16 k16 = kl;
+	bool ok = fwrite(&k16, 2, 1, f) == 1 && fwrite(key, 1, kl, f) == kl && fwrite(data, 1, len, f) == len;
+	fclose(f);
+	if (ok) { remove(p); ok = rename(tmp, p) == 0; }
+	if (!ok) remove(tmp);
+}

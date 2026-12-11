@@ -12,3 +12,10 @@ bool cache_has(const char *key, u32 max_age_s);
 void cache_put(const char *key, const u8 *data, size_t len);
 void cache_clear(void);
 size_t cache_used(void);
+
+// Picture cache on the SD card, so pictures seen before load instantly (also after a restart).
+// Files hold the full key, so a hash collision is just a miss. Wiped when it grows past ~96 MB.
+void disk_cache_init(const char *dir);
+bool disk_cache_get(const char *key, u8 **data, size_t *len);
+bool disk_cache_has(const char *key);
+void disk_cache_put(const char *key, const u8 *data, size_t len);

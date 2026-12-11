@@ -52,6 +52,7 @@ void line(float x0, float y0, float x1, float y1, float t, u32 c);
 
 void spinner(float x, float y, float r, u32 c);
 void background(float w, float h);
+void background_band(float w, float h, float y0, float y1);
 void logo(float x, float y, float s);
 
 // icons (drawn, centred on x,y, size s)
