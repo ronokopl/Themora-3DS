@@ -25,6 +25,7 @@ Everything you download shows up straight away in **Anemone3DS**.
 |---|---|
 | 🌍 **Two theme sites in one** | Themezer (the default, with the most features) and Theme Plaza. Switch with the **TZ / Plaza** button next to the tabs. |
 | 🎨 **Find exactly what you want** | Themes, splash screens and badge sets with the same filters as Themezer's website: sort, tags, colours, BGM, custom cursor, sounds, layout types and more. Tap a filter to see all its choices at once, pick several tags together and search every tag (adult tags too when your account shows adult content). |
+| 🪄 **Install themes in the app** | Tap **Install** on a theme and it goes straight onto your HOME Menu, no Anemone3DS needed. |
 | ⬇️ **Download queue** | Pick as many items as you like. They download one after another with a progress bar. |
 | 🎵 **Hear before you install** | Play a theme's **background music** and try its **sound effects** (cursor, opening apps, folders…) before downloading. |
 | 🖼️ **Full-screen preview** | See any theme exactly as it looks on both screens. |
@@ -52,7 +53,7 @@ Everything you download shows up straight away in **Anemone3DS**.
 
 ## 📥 Installing
 
-You need a 3DS with custom firmware (Luma3DS) and **[Anemone3DS](https://github.com/astronautlevel2/Anemone3DS)** to apply what you download.
+You need a 3DS with custom firmware (Luma3DS). Themora installs themes itself; for splashes you also need **[Anemone3DS](https://github.com/astronautlevel2/Anemone3DS)**.
 
 **Option A: scan the QR code with FBI (easiest)**
 
@@ -93,7 +94,8 @@ It checks GitHub when it starts and tells you when a new version is out. No FTP 
 1. **Browse.** Use the tabs at the top for Themes, Splashes and Badge Sets. Move with the D-pad or tap a card.
 2. **Look closer.** Press **A** (or tap the selected card) to open its details. Listen to the BGM with **Y**, try the sounds with **L**, or see it full screen with **R**.
 3. **Download.** Press **A** on the details page. The item joins the queue, and you can keep browsing.
-4. **Apply it.** Open **Anemone3DS**. Your new themes, splashes and badges are already in its lists.
+4. **Apply it.** For a theme, tap **Install** on its details page. When it says *Theme installed*, press **START → Exit & apply theme**, then press **HOME** on the power menu that opens (the .3dsx version restarts the console instead). HOME is blocked until then, because HOME Menu only picks up a new theme after it restarts.
+   Splashes and badges (and themes too, if you prefer) are already in **Anemone3DS**'s lists.
 
 ### Controls
 
@@ -156,6 +158,12 @@ Not directly. Themezer's login needs a captcha that the 3DS browser can't handle
 
 **The pairing page won't open on my phone.**
 Make sure the phone is on the same Wi-Fi as the 3DS (not mobile data or a guest network), type `http://` in front of the address, and keep the Account screen open on the 3DS.
+
+**Install says "No theme data yet".**
+Open the HOME Menu theme settings, pick any built-in theme once, then try again.
+
+**I don't like the installed theme / something looks wrong.**
+Pick another theme in HOME Menu theme settings (or install a different one). The first install also saves your HOME Menu settings file to `/3ds/Themora/theme_backup/SaveData.dat`.
 
 **The badge install went wrong!**
 Open **Menu → Install badges to HOME Menu → Restore original badges**, then restart.

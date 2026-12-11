@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include "cache.h"
 #include "dl.h"
+#include "install.h"
 #include "image.h"
 #include "net.h"
 #include "pair.h"
@@ -628,6 +629,8 @@ static int sfx_sel, sfx_last = -1;
 static float sfx_last_t = -10;
 
 static char toast_msg[128];
+static char inst_after[12];   // theme to install as soon as its download finishes
+static bool theme_pending;     // a theme was installed: HOME is blocked until we exit through the power menu
 static float toast_t = -10;
 static u32 toast_col;
 
@@ -982,7 +985,14 @@ static void sync_with_worker(void)
 			snprintf(m, sizeof m, "Downloaded: %s", q[i].name);
 			toast(m, C_GREEN);
 			sfx_play(S_DONE);
+			if (q[i].kind == K_THEME && !strcmp(inst_after, q[i].hex)) {
+				inst_after[0] = 0;
+				theme_install_start(q[i].path, q[i].hex);
+				snprintf(m, sizeof m, "Installing: %s", q[i].name);
+				toast(m, C_GREEN);
+			}
 		} else if (q[i].state == Q_FAIL) {
+			if (!strcmp(inst_after, q[i].hex)) inst_after[0] = 0;
 			char m[128];
 			snprintf(m, sizeof m, "%s: %s", q[i].name, q[i].msg);
 			toast(m, C_RED);
@@ -1378,9 +1388,54 @@ static void draw_bottom_browse(void)
 	button(B_QUEUE, I_DOWNLOAD, m, p ? 2 : 0);
 }
 
+// ================================================================ THEME INSTALL
+
+static void install_det(void)
+{
+	if (theme_install_busy()) { toast("Already installing a theme", C_AMBER); sfx_play(S_ERROR); return; }
+	char path[256];
+	struct stat st;
+	dl_target_path(det.kind, det.name, det.hex, path, sizeof path);
+	int qs = dl_state_of(det.kind, det.hex, NULL);
+	if (qs >= 0 && qs < Q_DONE) {
+		snprintf(inst_after, sizeof inst_after, "%s", det.hex);
+		toast("Will install when the download finishes", C_GREEN);
+		sfx_play(S_QUEUE);
+	} else if (stat(path, &st) == 0) {
+		theme_install_start(path, det.hex);
+		toast("Installing theme...", C_GREEN);
+		sfx_play(S_SELECT);
+	} else {
+		snprintf(inst_after, sizeof inst_after, "%s", det.hex);
+		enqueue(&det);
+	}
+}
+
+// shows the result of a finished install
+static void poll_install(void)
+{
+	// HOME Menu only reloads the theme after a restart, and going back to it now could even
+	// write its old theme over ours - so HOME stays blocked once a theme is in.
+	if (theme_pending && aptCheckHomePressRejected())
+		toast(envIsHomebrew() ? "To apply the theme: START > Exit (the console restarts)" : "To apply the theme: START > Exit, then press HOME", C_AMBER);
+	if (theme_install_busy() || (g_tinst.state != TI_DONE && g_tinst.state != TI_FAIL)) return;
+	if (g_tinst.state == TI_DONE) {
+		theme_pending = true;
+		toast(envIsHomebrew() ? "Theme installed! START > Exit restarts the console to apply it" :
+		      "Theme installed! Press START > Exit, then HOME to apply it", C_GREEN);
+		sfx_play(S_DONE);
+	} else {
+		if (!theme_pending) aptSetHomeAllowed(true);
+		toast(g_tinst.msg, C_RED);
+		sfx_play(S_ERROR);
+	}
+	g_tinst.state = TI_IDLE;
+}
+
 // ================================================================ DETAIL
 static Rect B_D_BACK = { 2, 2, 64, 24 };
-static Rect B_D_DL = { 10, 34, 300, 46 };
+static Rect B_D_DL0 = { 10, 34, 300, 46 }, B_D_DL;
+static Rect B_D_INST = { 194, 34, 116, 46 };
 static Rect B_D_FAV = { 10, 88, 146, 38 }, B_D_BGM = { 164, 88, 146, 38 };
 static Rect B_D_FULL = { 10, 132, 146, 38 }, B_D_SFX = { 164, 132, 146, 38 };
 
@@ -1407,6 +1462,13 @@ static void draw_bottom_detail(void)
 	float frac = 0;
 	int st = dl_state_of(det.kind, det.hex, &frac);
 	char m[96];
+	B_D_DL = B_D_DL0;
+	if (det.kind == K_THEME) {
+		B_D_DL.w = 178;
+		bool mine = !strcmp(inst_after, det.hex) || (theme_install_busy() && !strcmp(g_tinst.hex, det.hex));
+		button(B_D_INST, I_PLAY, theme_install_busy() && !strcmp(g_tinst.hex, det.hex) ? "Installing..." : mine ? "Queued" : "Install",
+		       det_loading ? 3 : mine ? 2 : 1);
+	}
 	if (st == Q_ACTIVE || st == Q_SAVING) {
 		rrect(B_D_DL.x, B_D_DL.y, B_D_DL.w, B_D_DL.h, 12, C_CARD2);
 		snprintf(m, sizeof m, st == Q_SAVING ? "Saving to SD..." : frac >= 0 ? "Downloading  %d%%" : "Downloading...", (int)(frac * 100));
@@ -1439,7 +1501,7 @@ static void draw_bottom_detail(void)
 	button(B_D_SFX, I_SOUND, det.kind != K_THEME ? "No sounds" : det.sfx ? "Theme sounds" : "No custom SFX",
 	       det.kind == K_THEME && det.sfx ? 0 : 3);
 
-	const char *where = det.kind == K_THEME ? "Saves to /Themes/ for Anemone3DS" :
+	const char *where = det.kind == K_THEME ? "Install puts it on your HOME Menu right away" :
 	                    det.kind == K_SPLASH ? "Saves to /Splashes/ for Anemone3DS" : "Saves to /Badges/<set>/ for Anemone3DS";
 	text(160, 178, 0.42f, C_DIM2, C2D_AlignCenter, where);
 	rect(0, 214, 320, 26, rgba(P_BG, 0xe0));
@@ -2370,7 +2432,7 @@ static void draw_bottom_menu(void)
 		case MI_BADGES: snprintf(lab, sizeof lab, "Install badges to HOME Menu"); snprintf(val, sizeof val, "Experimental"); break;
 		case MI_PATREON: snprintf(lab, sizeof lab, "Support me on Patreon"); snprintf(val, sizeof val, "Thank you!"); break;
 		case MI_ABOUT: snprintf(lab, sizeof lab, "About & GitHub"); snprintf(val, sizeof val, "v" APP_VERSION); break;
-		default: snprintf(lab, sizeof lab, "Exit"); break;
+		default: snprintf(lab, sizeof lab, theme_pending ? "Exit & apply theme" : "Exit"); break;
 		}
 		if (i == MI_THEME) circle(296, y + 11.5f, 5, C_GREEN);
 		text(34, y + 4, 0.48f, i == MI_EXIT ? C_RED : C_TEXT, 0, lab);
@@ -3249,6 +3311,7 @@ int main(int argc, char **argv)
 						int st = dl_state_of(det.kind, det.hex, NULL);
 						if (st < 0 || st >= Q_DONE) enqueue(&det); else { mode = M_QUEUE; sfx_play(S_OPEN); }
 					}
+					else if (hit(B_D_INST, tp) && det.kind == K_THEME && ready) install_det();
 					else if (hit(B_D_FAV, tp) && ready) toggle_fav(&det);
 					else if (hit(B_D_BGM, tp) && det.kind == K_THEME && ready) toggle_bgm(&det);
 					else if (hit(B_D_FULL, tp) && ready) open_full();
@@ -3458,6 +3521,7 @@ int main(int argc, char **argv)
 		if (mode != M_BROWSE) prev_sel = -1;
 
 		sync_with_worker();
+		poll_install();
 		ui_begin_frame();
 		C2D_TargetClear(top, C_BG);
 		C2D_TargetClear(bot, C_BG);
@@ -3530,5 +3594,11 @@ int main(int argc, char **argv)
 	C3D_Fini();
 	romfsExit();
 	gfxExit();
+	if (theme_pending) {
+		// Like Anemone3DS: a CIA opens the power menu (pressing HOME there reloads HOME Menu with the
+		// new theme); a .3dsx under the Homebrew Launcher restarts the console instead.
+		if (envIsHomebrew()) APT_HardwareResetAsync();
+		else srvPublishToSubscriber(0x202, 0);
+	}
 	return 0;
 }
