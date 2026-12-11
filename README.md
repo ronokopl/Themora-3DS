@@ -54,15 +54,25 @@ Everything you download shows up straight away in **Anemone3DS**.
 
 You need a 3DS with custom firmware (Luma3DS) and **[Anemone3DS](https://github.com/astronautlevel2/Anemone3DS)** to apply what you download.
 
-**Option A: CIA (recommended, shows up on your HOME Menu)**
+**Option A: scan the QR code with FBI (easiest)**
+
+<img src="docs/fbi_qr.png" width="200" align="right" alt="QR code: latest Themora.cia">
+
+1. On your 3DS, open **FBI** → **Remote Install** → **Scan QR Code**.
+2. Point the 3DS camera at this QR code and confirm.
+3. FBI downloads and installs the latest **`Themora.cia`**. It always points to the newest release.
+
+<br clear="right">
+
+**Option B: CIA from the release page**
 1. Download **`Themora.cia`** from the [latest release](../../releases/latest).
 2. Copy it to your SD card (for example into a `cias` folder).
 3. On your 3DS, open **FBI** → **SD** → find the file → **Install CIA**.
 
-**Option B: Homebrew Launcher**
+**Option C: Homebrew Launcher**
 Copy **`Themora.3dsx`** into the `/3ds/` folder on your SD card and open it from the Homebrew Launcher.
 
-**Option C: Universal Updater**
+**Option D: Universal Updater**
 In Universal Updater go to **Settings → Select UniStore → Add new → Add with keyboard** and enter:
 ```
 https://raw.githubusercontent.com/ronokopl/Themora-3DS/main/themora.unistore
