@@ -1,0 +1,35 @@
+{
+	"storeInfo": {
+		"title": "Themora",
+		"author": "ronokopl",
+		"description": "Themora - theme downloader: themes, splashes and badges from Themezer and Theme Plaza for Anemone3DS.",
+		"file": "themora.unistore",
+		"url": "https://raw.githubusercontent.com/ronokopl/Themora-3DS/main/themora.unistore",
+		"version": 4,
+		"revision": 1
+	},
+	"storeContent": [
+		{
+			"info": {
+				"title": "Themora",
+				"author": "ronokopl",
+				"version": "v2.0.0",
+				"category": ["utility"],
+				"console": ["3DS"],
+				"description": "Theme downloader: browse Themezer and Theme Plaza and download themes, splashes and badge sets for Anemone3DS, with a download queue, BGM and sound previews.",
+				"license": "unknown",
+				"icon_index": -1,
+				"sheet_index": 0,
+				"last_updated": "2026-12-11 at 12:00 (UTC)"
+			},
+			"Themora.cia": [
+				{ "type": "downloadRelease", "repo": "ronokopl/Themora-3DS", "file": "Themora.cia", "output": "sdmc:/Themora.cia" },
+				{ "type": "installCia", "file": "sdmc:/Themora.cia" },
+				{ "type": "deleteFile", "file": "sdmc:/Themora.cia" }
+			],
+			"Themora.3dsx": [
+				{ "type": "downloadRelease", "repo": "ronokopl/Themora-3DS", "file": "Themora.3dsx", "output": "%3DSX%/Themora.3dsx" }
+			]
+		}
+	]
+}
