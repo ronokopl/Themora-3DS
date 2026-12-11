@@ -364,7 +364,9 @@ def main():
         for i, t in enumerate(cfg['titles']):
             hw, hh, z = t['width'] / 2, t['height'] / 2, t['z']
             u0, v0, u1, v1 = t['uv']
-            q = quad_object('title%d' % i, ((-hw, 0, z - hh), (hw, 0, z - hh), (hw, 0, z + hh), (-hw, 0, z + hh)), tmat, common)
+            # pivot at the centre of the line: it is a screen-facing billboard on the 3DS (see cgfx_convert.py)
+            q = quad_object('title%d' % i, ((-hw, 0, -hh), (hw, 0, -hh), (hw, 0, hh), (-hw, 0, hh)), tmat, common)
+            q.location = (0, 0, z)
             uvl = q.data.uv_layers[0].data
             for k, uv in enumerate(((u0, v0), (u1, v0), (u1, v1), (u0, v1))):
                 uvl[k].uv = uv

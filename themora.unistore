@@ -6,14 +6,14 @@
 		"file": "themora.unistore",
 		"url": "https://raw.githubusercontent.com/ronokopl/Themora-3DS/main/themora.unistore",
 		"version": 4,
-		"revision": 1
+		"revision": 2
 	},
 	"storeContent": [
 		{
 			"info": {
 				"title": "Themora",
 				"author": "ronokopl",
-				"version": "v2.0.0",
+				"version": "v2.0.1",
 				"category": ["utility"],
 				"console": ["3DS"],
 				"description": "Theme downloader: browse Themezer and Theme Plaza and download themes, splashes and badge sets for Anemone3DS, with a download queue, BGM and sound previews.",

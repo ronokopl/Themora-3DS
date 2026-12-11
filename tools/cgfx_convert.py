@@ -1,4 +1,4 @@
-"""glTF -> CGFX for the HOME Menu banner: pycgfx, plus one fix-up.
+"""glTF -> CGFX for the HOME Menu banner: pycgfx, plus two fix-ups.
 
 pycgfx only writes animation tracks for the nodes that move, in glTF node order. Here every bone of the
 skeleton gets a track, in skeleton order, and the ones that don't move get a constant "stay put" track.
@@ -19,6 +19,14 @@ from cgfx.dict import DictInfo
 gltf = gltflib.GLTF.load(IN, load_file_resources=True)
 cgfx = pc.convert_gltf(gltf)
 cmdl = cgfx.data.models['COMMON']
+
+# The HOME Menu moves its camera around the banner, so a flat title turns with the view. Screen billboards
+# always face the screen square-on (bones named title*).
+from cgfx.sobj import BillboardMode
+for name in cmdl.skeleton.bones:
+    if name.startswith('title'):
+        cmdl.skeleton.bones[name].billboard_mode = BillboardMode.Screen
+        print('billboard:', name)
 anims = cgfx.data.skeletal_animations
 canm = anims['COMMON'] if anims.len() else None
 if canm is not None:
