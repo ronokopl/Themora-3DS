@@ -1077,7 +1077,7 @@ static int tg_sel, tg_scroll;
 static float tg_del_t = -10;
 static int tg_del_i = -1;
 static bool want_kb_ctag;
-static int tg_ty0, tg_scroll0;
+static int tg_ty0, tg_tx0, tg_scroll0;   // (where the finger went down: on release the 3DS reports 0,0)
 static bool tg_drag, tg_moved;
 
 static void tag_cell(int i, float *x, float *y) { *x = 8 + (i % TG_COLS) * 102; *y = TG_TOP + (i / TG_COLS - tg_scroll) * TG_STEP; }
@@ -1182,7 +1182,7 @@ static bool tags_input(u32 down, touchPosition tp)
 	}
 	// touch: drag scrolls, a tap toggles
 	int rows = (n + TG_COLS - 1) / TG_COLS, maxs = rows > TG_ROWS ? rows - TG_ROWS : 0;
-	if ((down & KEY_TOUCH) && tp.py >= TG_TOP && tp.py < 204) { tg_drag = true; tg_moved = false; tg_ty0 = tp.py; tg_scroll0 = tg_scroll; }
+	if ((down & KEY_TOUCH) && tp.py >= TG_TOP && tp.py < 204) { tg_drag = true; tg_moved = false; tg_ty0 = tp.py; tg_tx0 = tp.px; tg_scroll0 = tg_scroll; }
 	else if (tg_drag && (held & KEY_TOUCH)) {
 		int dy = tp.py - tg_ty0;
 		if (abs(dy) > 8) tg_moved = true;
@@ -1194,7 +1194,7 @@ static bool tags_input(u32 down, touchPosition tp)
 				float x, y;
 				tag_cell(i, &x, &y);
 				if (y < TG_TOP - 1 || y > TG_TOP + (TG_ROWS - 1) * TG_STEP + 1) continue;
-				if (tg_ty0 >= y && tg_ty0 < y + 30 && tp.px >= x && tp.px < x + 96) { tg_sel = i; tag_activate(i); break; }
+				if (tg_ty0 >= y && tg_ty0 < y + 30 && tg_tx0 >= x && tg_tx0 < x + 96) { tg_sel = i; tag_activate(i); break; }
 			}
 		}
 	}
