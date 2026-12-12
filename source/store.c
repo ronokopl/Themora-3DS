@@ -87,8 +87,8 @@ void settings_save(void)
 	mkdir(APP_DIR, 0777);
 	FILE *f = fopen(SETTINGS_FILE, "w");
 	if (!f) return;
-	fprintf(f, "sound_variant=%d\nsound_on=%d\nautoplay_bgm=%d\nui_theme=%d\ncookie=%s\nuser=%s\nnsfw_mode=%s\n",
-	        g_set.sound_variant, g_set.sound_on, g_set.autoplay_bgm, g_set.ui_theme, g_set.cookie, g_set.user, g_set.nsfw_mode);
+	fprintf(f, "sound_variant=%d\nsound_on=%d\nautoplay_bgm=%d\nui_theme=%d\nlight_mode=%d\ncookie=%s\nuser=%s\nnsfw_mode=%s\n",
+	        g_set.sound_variant, g_set.sound_on, g_set.autoplay_bgm, g_set.ui_theme, g_set.light_mode, g_set.cookie, g_set.user, g_set.nsfw_mode);
 	fclose(f);
 }
 
@@ -105,6 +105,7 @@ static void settings_load(void)
 		if (!strcmp(line, "sound_variant")) g_set.sound_variant = atoi(v) % 3;
 		else if (!strcmp(line, "sound_on")) g_set.sound_on = atoi(v) != 0;
 		else if (!strcmp(line, "ui_theme")) g_set.ui_theme = atoi(v);
+		else if (!strcmp(line, "light_mode")) g_set.light_mode = atoi(v) != 0;
 		else if (!strcmp(line, "autoplay_bgm")) g_set.autoplay_bgm = atoi(v) != 0;
 		else if (!strcmp(line, "cookie")) snprintf(g_set.cookie, sizeof g_set.cookie, "%s", v);
 		else if (!strcmp(line, "user")) snprintf(g_set.user, sizeof g_set.user, "%s", v);

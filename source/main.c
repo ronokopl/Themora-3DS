@@ -73,6 +73,30 @@ static bool one_pending, one_ready, one_ok;
 static int one_kind;
 static char one_hex[12], one_err[96];
 static Item one_item;
+// (SD card item opened by a guessed Theme Plaza id: checked when the details arrive)
+static char det_verify_path[256], det_verify_name[96], det_verify_name2[96];
+static bool lv_dirty;
+static int imenu;
+static Entry *lv_cur(void);
+static void open_local_detail(const Entry *e, int from);
+static void norm_name(const char *s, char *o, size_t cap)
+{
+	size_t k = 0;
+	for (; *s && k + 1 < cap; s++) {
+		unsigned char c = *s;
+		if (c >= 'A' && c <= 'Z') c += 32;
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) o[k++] = c;
+	}
+	o[k] = 0;
+}
+static bool names_match(const char *a, const char *b)
+{
+	char x[128], y[128];
+	norm_name(a, x, sizeof x);
+	norm_name(b, y, sizeof y);
+	if (strlen(x) < 3 || strlen(y) < 3) return false;
+	return strstr(x, y) || strstr(y, x);
+}
 
 static volatile int tg_gen;          // tag suggestions for the filter picker
 static bool tg_pending, tg_ready;
@@ -151,6 +175,22 @@ static volatile u32 wd_frame;
 static void wd(const char *what) { if (wd_me >= 0) wd_at[wd_me] = what; }
 static void wd_set_url(const char *u) { if (wd_me >= 0) wd_url[wd_me] = u; }
 static volatile bool wd_quit;
+// true while HOME Menu (or sleep) has the screen: every background thread stops, so HOME Menu
+// gets the CPU and the SD card to itself.
+static volatile bool g_paused;
+static volatile u64 g_resume_at;   // after coming back, the screen gets a head start before background work
+static void bg_pause_wait(void)
+{
+	while ((g_paused || osGetTime() < g_resume_at) && !quitting) svcSleepThread(50 * 1000000LL);
+}
+static aptHookCookie apt_cookie;
+static void apt_hook(APT_HookType h, void *p)
+{
+	(void)p;
+	if (h == APTHOOK_ONSUSPEND || h == APTHOOK_ONSLEEP) g_paused = true;
+	else if (h == APTHOOK_ONRESTORE || h == APTHOOK_ONWAKEUP) { g_resume_at = osGetTime() + 1200; g_paused = false; }
+}
+
 static void watchdog(void *arg)
 {
 	(void)arg;
@@ -159,7 +199,7 @@ static void watchdog(void *arg)
 	while (!wd_quit) {
 		svcSleepThread(500 * 1000000LL);
 		u32 f = wd_frame;
-		if (f != last) { last = f; still = 0; continue; }
+		if (f != last || g_paused) { last = f; still = 0; continue; }
 		if (++still == 6 || (still > 6 && still % 20 == 0)) {
 			static const char *nm[WD_SLOTS] = { "main", "worker", "loader0", "loader1" };
 			tlog("FREEZE %d s: screen not updating", still / 2);
@@ -220,9 +260,33 @@ static bool from_cache(const char *key, Buf *b, char *err, u32 age, bool disk)
 	return true;
 }
 
+static u8 *zip_entry(const char *zip, const char *name, size_t max, size_t *len);
+static bool splash_pixels(const char *path, Pixels *out);
+// "zip:<file>\t<path>": a file out of a theme/splash on the SD card, read like a download
+// ("@splash" = the splash's two screens as one picture). 200, or 404 if it isn't there.
+static int fetch_local(const char *url, Buf *b, char *err, size_t errlen)
+{
+	const char *tab = strchr(url + 4, '\t');
+	if (!tab) return 404;
+	char name[64];
+	snprintf(name, sizeof name, "%.*s", (int)(tab - url - 4), url + 4);
+	const char *path = tab + 1;
+	u8 *d = NULL;
+	size_t n = 0;
+	if (!strcmp(name, "@splash")) {
+		Pixels px = { 0 };
+		if (splash_pixels(path, &px)) { d = img_raw_encode(&px, &n); img_free(&px); }
+	} else d = zip_entry(path, name, 8u << 20, &n);
+	if (!d) { if (err) snprintf(err, errlen, "Not in this file"); return 404; }
+	free(b->data);
+	b->data = d; b->len = b->cap = n;
+	return 200;
+}
+
 static int fetch(NetConn *c, const char *url, const char *post, Buf *b, volatile int *gen, int want, char *err, size_t errlen,
                  volatile u32 *now, volatile u32 *total, int cache_age)
 {
+	if (!post && !strncmp(url, "zip:", 4)) return fetch_local(url, b, err, errlen);
 	const char *key = post ? post : url;
 	bool pic = cache_age == 0 && !post;   // pictures: kept on the SD card too
 	u64 t0 = osGetTime();
@@ -356,9 +420,34 @@ static bool do_meta(NetConn *c, Buf *bp, char *err, size_t errlen)
 // ---- small icons of downloaded items, like Anemone3DS shows: icon.png (or the SMDH icon) from a
 // theme/splash zip, _seticon.png from a badge folder. The loader threads read and decode them
 // (never the screen thread), and keep a decoded copy on the SD card so they come back instantly.
+static u8 *zip_entry_nolock(const char *zip, const char *name, size_t max, size_t *len);
+// one file out of a theme zip or unpacked folder (one SD read at a time: see g_sdlk)
 static u8 *zip_entry(const char *zip, const char *name, size_t max, size_t *len)
 {
-	unzFile uz = unzOpen64(zip);
+	LightLock_Lock(&g_sdlk);
+	u8 *r = zip_entry_nolock(zip, name, max, len);
+	LightLock_Unlock(&g_sdlk);
+	return r;
+}
+static u8 *zip_entry_nolock(const char *zip, const char *name, size_t max, size_t *len)
+{
+	struct stat st;
+	if (stat(zip, &st) == 0 && S_ISDIR(st.st_mode)) {
+		// an unpacked theme/splash folder
+		char f[320];
+		snprintf(f, sizeof f, "%s/%s", zip, name);
+		FILE *fp = fopen(f, "rb");
+		if (!fp) return NULL;
+		fseek(fp, 0, SEEK_END);
+		long n = ftell(fp);
+		fseek(fp, 0, SEEK_SET);
+		u8 *buf = n > 0 && (size_t)n <= max ? malloc(n) : NULL;
+		if (buf && fread(buf, 1, n, fp) == (size_t)n) *len = n;
+		else { free(buf); buf = NULL; }
+		fclose(fp);
+		return buf;
+	}
+	unzFile uz = zip_open_fast(zip);
 	if (!uz) return NULL;
 	u8 *buf = NULL;
 	unz_file_info64 fi;
@@ -397,6 +486,12 @@ static bool raw_get(const char *key, Pixels *p)
 {
 	u8 *d; size_t n;
 	if (!disk_cache_get(key, &d, &n)) return false;
+	if (n > 3 && d[0] == 0xFF && d[1] == 0xD8) {
+		// previews are kept as small JPEGs (~12 KB instead of ~145 KB of pixels)
+		bool ok = img_decode(d, n, 1024, p);
+		free(d);
+		return ok;
+	}
 	u16 w = 0, h = 0;
 	if (n >= 4) { memcpy(&w, d, 2); memcpy(&h, d + 2, 2); }
 	bool ok = w && h && n == 4 + (size_t)w * h * 4;
@@ -411,6 +506,11 @@ static bool raw_get(const char *key, Pixels *p)
 
 static void raw_put(const char *key, const Pixels *p)
 {
+	if (p->w * p->h > 64 * 64) {
+		size_t jn = 0;
+		u8 *j = img_jpeg_encode(p, 88, &jn);
+		if (j) { disk_cache_put(key, j, jn); free(j); return; }
+	}
 	size_t n = 4 + (size_t)p->w * p->h * 4;
 	u8 *d = malloc(n);
 	if (!d) return;
@@ -429,7 +529,9 @@ static bool ico_pixels(const char *path, Pixels *p)
 	if (raw_get(key, p)) return true;
 	size_t n = strlen(path), len = 0;
 	Pixels big = { 0 };
-	if (n > 4 && !strcasecmp(path + n - 4, ".zip")) {
+	struct stat st;
+	bool badge_dir = strncasecmp(path, "sdmc:/Badges/", 13) == 0;
+	if ((n > 4 && !strcasecmp(path + n - 4, ".zip")) || (!badge_dir && stat(path, &st) == 0 && S_ISDIR(st.st_mode))) {
 		u8 *d = zip_entry(path, "icon.png", 256 * 1024, &len);
 		bool ok = d && img_decode(d, len, 64, &big);
 		free(d);
@@ -515,6 +617,71 @@ static bool ico_draw(const char *path, float x, float y, float sz, int *unused)
 
 // (loader) Preview of a downloaded item. spec = "list:<thumb url>	<sd path>". Tries, fastest first:
 // the picture already cached, a decoded copy saved earlier, preview.png from the zip, the network.
+// A Luma3DS splash (raw framebuffers: splash.bin 400x240, splashbottom.bin 320x240, 3 bytes BGR per
+// pixel, stored a column at a time from the bottom up) drawn as one picture: top screen over bottom.
+static bool splash_pixels(const char *path, Pixels *out)
+{
+	size_t tn = 0, bn = 0;
+	u8 *top = zip_entry(path, "splash.bin", 400 * 240 * 3, &tn);
+	u8 *bot = zip_entry(path, "splashbottom.bin", 320 * 240 * 3, &bn);
+	if (tn != 400 * 240 * 3) { free(top); top = NULL; }   // (another format: not drawn)
+	if (bn != 320 * 240 * 3) { free(bot); bot = NULL; }
+	bool ok = false;
+	if (top || bot) {
+		int h = (top ? 240 : 0) + (bot ? 240 : 0);
+		u32 *px = malloc(400 * h * 4);
+		if (px) {
+			for (int i = 0; i < 400 * h; i++) px[i] = 0x000000FF;
+			const u8 *src[2] = { top, bot };
+			int y0 = 0;
+			for (int sc = 0; sc < 2; sc++) {
+				if (!src[sc]) continue;
+				int w = sc ? 320 : 400, x0 = sc ? 40 : 0;
+				for (int x = 0; x < w; x++) {
+					const u8 *col = src[sc] + x * 240 * 3;
+					for (int y = 0; y < 240; y++) {
+						const u8 *q = col + (239 - y) * 3;
+						px[(y0 + y) * 400 + x0 + x] = (u32)q[2] << 24 | (u32)q[1] << 16 | (u32)q[0] << 8 | 0xFF;
+					}
+				}
+				y0 += 240;
+			}
+			out->px = px; out->w = 400; out->h = h;
+			ok = true;
+		}
+	}
+	free(top); free(bot);
+	return ok;
+}
+
+// The preview of a downloaded item from its own file (preview.png, or a splash's screens),
+// saved decoded so the next time is one quick read.
+static bool local_preview(const char *path, Pixels *fit)
+{
+	char key[300];
+	snprintf(key, sizeof key, "pv:%s", path);
+	if (!path[0] || !strncasecmp(path, "sdmc:/Badges/", 13)) return false;
+	key[0] = 'x';
+	if (disk_cache_has(key)) return false;   // looked before: this file has no preview
+	key[0] = 'p';
+	Pixels full = { 0 };
+	bool ok = false;
+	size_t n = 0;
+	u8 *d = zip_entry(path, "preview.png", 4u << 20, &n);
+	if (d) {
+		ok = img_decode(d, n, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
+		free(d);
+		img_free(&full);
+	}
+	if (!ok && !strncasecmp(path, "sdmc:/Splashes/", 15) && splash_pixels(path, &full)) {
+		ok = img_fit(&full, PV_W, PV_H, fit);
+		img_free(&full);
+	}
+	if (ok) raw_put(key, fit);
+	else { key[0] = 'x'; disk_cache_put(key, (const u8 *)"x", 1); }   // "xv:<path>": has none
+	return ok;
+}
+
 static bool list_preview(NetConn *c, const char *spec, Pixels *fit, Buf *bp, char *err, size_t errlen)
 {
 	char thumb[300] = "", key[300];
@@ -525,27 +692,20 @@ static bool list_preview(NetConn *c, const char *spec, Pixels *fit, Buf *bp, cha
 	bool ok = false;
 	u8 *d = NULL; size_t n = 0;
 	wd("loader: list preview");
+	// fastest first: already decoded (raw), then pictures in memory/on the SD card, then the network
+	snprintf(key, sizeof key, "pv:%s", path);
+	if (path[0] && raw_get(key, fit)) return true;
 	if (thumb[0] && (cache_get(thumb, &d, &n, 0) || disk_cache_get(thumb, &d, &n))) {
 		ok = img_decode(d, n, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
 		free(d);
 		img_free(&full);
-		if (ok) return true;
+		if (ok) { if (path[0]) raw_put(key, fit); return true; }
 	}
-	snprintf(key, sizeof key, "pv:%s", path);
-	if (path[0] && raw_get(key, fit)) return true;
-	size_t pl = strlen(path);
-	if (pl > 4 && !strcasecmp(path + pl - 4, ".zip")) {
-		d = zip_entry(path, "preview.png", 4u << 20, &n);
-		if (d) {
-			ok = img_decode(d, n, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
-			free(d);
-			img_free(&full);
-			if (ok) { raw_put(key, fit); return true; }
-		}
-	}
+	if (local_preview(path, fit)) return true;
 	if (thumb[0] && fetch(c, thumb, NULL, bp, NULL, 0, err, errlen, NULL, NULL, 0) == 200) {
 		ok = img_decode(bp->data, bp->len, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
 		img_free(&full);
+		if (ok && path[0]) raw_put(key, fit);
 	}
 	return ok;
 }
@@ -679,7 +839,7 @@ static int warm_n;
 // Called with L held.
 static void warm_add(const char *url)
 {
-	if (!url[0] || cache_has(url, 0)) return;
+	if (!url[0] || !strncmp(url, "zip:", 4) || cache_has(url, 0)) return;   // (files on the SD card load quickly anyway)
 	for (int i = 0; i < warm_n; i++) if (!strcmp(warm_q[i], url)) return;
 	if (warm_n == WARM_MAX) { memmove(warm_q[0], warm_q[1], sizeof warm_q[0] * (WARM_MAX - 1)); warm_n--; }
 	snprintf(warm_q[warm_n++], sizeof warm_q[0], "%s", url);
@@ -711,6 +871,7 @@ static bool do_warm(NetConn *c, Buf *bp, char *err, size_t errlen)
 #define NLOAD 2
 static volatile bool g_browsing = true;   // prefetching only while on the Browse screen (it keeps the SD card busy)
 static NetConn *lconn[NLOAD];
+static volatile u64 g_load_busy_at;   // last time a loader did something you're waiting for
 static void worker2(void *arg)
 {
 	NetConn *c = lconn[(int)arg];
@@ -718,16 +879,19 @@ static void worker2(void *arg)
 	Buf b = { 0 };
 	char err[128];
 	while (!quitting) {
+		bg_pause_wait();
+		// an install reads a big zip: the SD card is all its own until it's done
+		if (theme_install_busy()) { svcSleepThread(50 * 1000000LL); continue; }
 		wd("loader: idle");
 		// (checked before taking L: dl has its own lock)
 		bool may_pf = (int)arg == NLOAD - 1 && g_browsing && dl_pending() == 0 && !theme_install_busy();
 		wd("loader: taking lock L");
 		LightLock_Lock(&L);
 		wd("loader: has L");
-		if (do_preview(c, &b, err, sizeof err)) continue;
-		if (do_icon()) continue;
-		if (do_warm(c, &b, err, sizeof err)) continue;
-		if (do_thumb(c, &b, err, sizeof err)) continue;
+		if (do_preview(c, &b, err, sizeof err)) { g_load_busy_at = osGetTime(); continue; }
+		if (do_icon()) { g_load_busy_at = osGetTime(); continue; }
+		if (do_warm(c, &b, err, sizeof err)) { g_load_busy_at = osGetTime(); continue; }
+		if (do_thumb(c, &b, err, sizeof err)) { g_load_busy_at = osGetTime(); continue; }
 		if (may_pf && do_prefetch(c, &b, err, sizeof err)) continue;
 		LightLock_Unlock(&L);
 		LightEvent_WaitTimeout(&wake2, 100 * 1000 * 1000LL);
@@ -749,6 +913,7 @@ static void worker(void *arg)
 	Buf b = { 0 };
 	char err[128];
 	while (!quitting) {
+		bg_pause_wait();
 		LightLock_Lock(&L);
 		if (s_pending) {
 			int g = s_gen, kind = s_kind, from = s_src, pg = s_page;
@@ -1014,13 +1179,13 @@ static int inst_kind = K_THEME;
 static bool ico_draw(const char *path, float x, float y, float sz, int *load_budget);
 
 // Starts installing a downloaded theme or splash zip and opens the install window.
-static bool inst_nobgm;   // the chosen "without music" option (also for an install that waits on a download)
+static int inst_mode;   // TM_FULL / TM_NOBGM / TM_BGMONLY (also for an install that waits on a download)
 static void install_zip(int kind, const char *path, const char *hex, const char *name)
 {
 	snprintf(inst_name, sizeof inst_name, "%s", name);
 	snprintf(inst_path, sizeof inst_path, "%s", path);
 	if (kind == K_SPLASH) splash_install_start(path, hex, name);
-	else theme_install_start(path, hex, name, inst_nobgm);
+	else theme_install_start(path, hex, name, inst_mode);
 	inst_ui = 1;
 }
 static float toast_t = -10;
@@ -1272,6 +1437,35 @@ static void sync_with_worker(void)
 	if (one_ready) {
 		one_ready = false;
 		det_loading = false;
+		if (det_verify_path[0]) {
+			// an SD card item opened by the Theme Plaza id in its file name: only if it's really that one
+			bool same = one_ok && (names_match(one_item.name, det_verify_name) || names_match(one_item.name, det_verify_name2));
+			if (same) {
+				for (int i = 0; i < g_hist.n; i++)
+					if (!strcasecmp(g_hist.e[i].path, det_verify_path)) {
+						Entry *he = &g_hist.e[i];
+						snprintf(he->hex, sizeof he->hex, "%s", one_item.hex);
+						snprintf(he->thumb, sizeof he->thumb, "%s", one_item.thumb);
+						if (!he->creator[0]) snprintf(he->creator, sizeof he->creator, "%s", one_item.creator);
+						list_save(&g_hist);
+						lv_dirty = true;
+						break;
+					}
+			}
+			char det_verify_path_was[256];
+			snprintf(det_verify_path_was, sizeof det_verify_path_was, "%s", det_verify_path);
+			det_verify_path[0] = 0;
+			if (!same) {
+				one_ok = false;
+				if (mode == M_DETAIL) {
+					// not that Theme Plaza item after all: its own details from the file
+					for (int i = 0; i < g_hist.n; i++)
+						if (!strcasecmp(g_hist.e[i].path, det_verify_path_was)) { open_local_detail(&g_hist.e[i], detail_from); break; }
+				}
+				one_err[0] = 0;
+				goto one_done;
+			}
+		}
 		if (one_ok && mode == M_DETAIL) det = one_item;
 		else if (!one_ok) {
 			toast(one_err[0] ? one_err : "Couldn't load that item", C_RED);
@@ -1279,6 +1473,7 @@ static void sync_with_worker(void)
 			if (mode == M_DETAIL) mode = detail_from;
 		}
 	}
+one_done:
 	u8 *bdata = NULL;
 	size_t blen = 0;
 	bool bready = false;
@@ -1420,7 +1615,8 @@ static Entry entry_of(const Item *it)
 	snprintf(e.hex, sizeof e.hex, "%s", it->hex);
 	snprintf(e.name, sizeof e.name, "%s", it->name);
 	snprintf(e.creator, sizeof e.creator, "%s", it->creator);
-	snprintf(e.thumb, sizeof e.thumb, "%s", it->thumb);
+	if (!strncmp(it->thumb, "list:	", 6)) snprintf(e.path, sizeof e.path, "%s", it->thumb + 6);   // on the SD card only
+	else snprintf(e.thumb, sizeof e.thumb, "%s", it->thumb);
 	e.time = (u64)time(NULL);
 	return e;
 }
@@ -1478,6 +1674,15 @@ static void open_detail_item(const Item *it, int from)
 
 static void open_detail_id(int k, const char *hex, const char *name, int from)
 {
+	det_verify_path[0] = 0;   // (open_sd_item sets it again after this)
+	if (hex[0] == '~') {
+		// found on the SD card (not on a site): its details come from its own file
+		int i = list_find(&g_hist, k, hex);
+		if (i >= 0) { open_local_detail(&g_hist.e[i], from); return; }
+		toast("That file isn't on the SD card any more", C_RED);
+		sfx_play(S_ERROR);
+		return;
+	}
 	memset(&det, 0, sizeof det);
 	det.kind = k;
 	snprintf(det.hex, sizeof det.hex, "%s", hex);
@@ -1485,6 +1690,37 @@ static void open_detail_id(int k, const char *hex, const char *name, int from)
 	detail_from = from;
 	mode = M_DETAIL;
 	request_single(k, hex);
+	sfx_play(S_OPEN);
+}
+
+// The same details page for something that's only on the SD card: previews, screens, music and
+// sounds all come out of its own zip/folder (see fetch_local).
+static void open_local_detail(const Entry *e, int from)
+{
+	memset(&det, 0, sizeof det);
+	det.kind = e->kind;
+	snprintf(det.hex, sizeof det.hex, "%s", e->hex);
+	snprintf(det.name, sizeof det.name, "%s", e->name);
+	snprintf(det.creator, sizeof det.creator, "%s", e->creator);
+	const char *f = strrchr(e->path, '/');
+	snprintf(det.desc, sizeof det.desc, "On your SD card: %s", f ? f + 1 : e->path);
+	snprintf(det.thumb, sizeof det.thumb, "list:\t%s", e->path);
+	snprintf(det.sd, sizeof det.sd, "%s", det.thumb);
+	if (e->kind == K_SPLASH) {
+		snprintf(det.top, sizeof det.top, "zip:@splash\t%s", e->path);
+		snprintf(det.bottom, sizeof det.bottom, "%s", det.top);
+	} else if (e->kind == K_THEME) {
+		snprintf(det.top, sizeof det.top, "zip:preview.png\t%s", e->path);
+		snprintf(det.bottom, sizeof det.bottom, "%s", det.top);
+		snprintf(det.bgm_url, sizeof det.bgm_url, "zip:bgm.ogg\t%s", e->path);
+		snprintf(det.body_url, sizeof det.body_url, "zip:body_LZ.bin\t%s", e->path);
+		det.bgm = det.sfx = true;
+	}
+	snprintf(det.dl, sizeof det.dl, "sd");   // (nothing to download: it's here)
+	det.mstate = 2;
+	det_loading = false;
+	detail_from = from;
+	mode = M_DETAIL;
 	sfx_play(S_OPEN);
 }
 
@@ -1598,7 +1834,8 @@ static void draw_item_info(const Item *it, bool with_desc)
 		y += 17;
 	}
 	// stats
-	if (it->hex[0] && (it->downloads || it->saves || it->creator[0])) {
+	bool local = it->hex[0] == '~';   // only on the SD card: no site stats, features unknown
+	if (it->hex[0] && !local && (it->downloads || it->saves || it->creator[0])) {
 		fmt_count(it->downloads, m, sizeof m);
 		icon(I_DOWNLOAD, x + 5, y + 7, 9, C_DIM);
 		text(x + 13, y, 0.46f, C_TEXT, 0, m);
@@ -1618,12 +1855,12 @@ static void draw_item_info(const Item *it, bool with_desc)
 	#define CHIP(cond, label, bg, fg) if (cond) { chip(cx, y, label, bg, fg, &cw); cx += cw + 4; if (cx > x + w - 40) { cx = x; y += 17; } }
 	CHIP(it->nsfw, "NSFW", rgba(0x7f1d1d, 255), rgba(0xfecaca, 255));
 	CHIP(it->ai, "AI", rgba(0x3b0764, 255), rgba(0xe9d5ff, 255));
-	CHIP(it->bgm, "BGM", rgba(P_ACC_DARK, 255), C_GREEN_L);
-	CHIP(it->sfx, "SFX", C_CARD2, C_TEXT);
+	CHIP(it->bgm && !local, "BGM", rgba(P_ACC_DARK, 255), C_GREEN_L);
+	CHIP(it->sfx && !local, "SFX", C_CARD2, C_TEXT);
 	CHIP(it->cursor, "Cursor", C_CARD2, C_TEXT);
 	CHIP(it->folders, "Folders", C_CARD2, C_TEXT);
 	CHIP(it->gamecard, "Gamecard", C_CARD2, C_TEXT);
-	CHIP(list_find(&g_hist, it->kind, it->hex) >= 0, "Downloaded", rgba(P_ACC_DARK, 255), C_GREEN_L);
+	CHIP(list_find(&g_hist, it->kind, it->hex) >= 0, local ? "On SD card" : "Downloaded", rgba(P_ACC_DARK, 255), C_GREEN_L);
 	CHIP(list_find(&g_favs, it->kind, it->hex) >= 0, "Favorite", rgba(0x831843, 255), rgba(0xfbcfe8, 255));
 	if (cx > x) y += 18;
 	// tags
@@ -1708,7 +1945,7 @@ static void draw_bottom_browse(void)
 	// source switch: Themezer <-> Theme Plaza
 	rrect(B_SRC.x, B_SRC.y, B_SRC.w, B_SRC.h, 12, src == SRC_TP ? rgba(0x9d174d, 255) : rgba(P_ACC_DARK, 255));
 	rframe(B_SRC.x, B_SRC.y, B_SRC.w, B_SRC.h, 12, 1.2f, src == SRC_TP ? C_PINK : C_GREEN, 0);
-	text(B_SRC.x + B_SRC.w / 2, 6, 0.46f, C_TEXT, C2D_AlignCenter, src == SRC_TP ? "Plaza" : "TZ");
+	text(B_SRC.x + B_SRC.w / 2, 6, 0.46f, src == SRC_TP ? rgba(0xffffff, 255) : C_TEXT, C2D_AlignCenter, src == SRC_TP ? "Plaza" : "TZ");
 #endif
 	rrect(B_MENU.x, B_MENU.y, B_MENU.w, B_MENU.h, 12, C_CARD2);
 	icon(I_MENU, B_MENU.x + B_MENU.w / 2, B_MENU.y + 12, 12, C_TEXT);
@@ -1735,8 +1972,8 @@ static void draw_bottom_browse(void)
 			rrect(x + 8, y + 8, CELL_W - 16, CELL_H - 16, 6, mix_col(C_CARD, C_CARD2, sh));
 		}
 		// corner markers
-		if (items[i].nsfw) { rrect(x + 6, y + 5, 26, 12, 6, rgba(0xb91c1c, 0xe0)); text(x + 9, y + 5.5f, 0.36f, C_TEXT, 0, "18+"); }
-		if (list_find(&g_hist, items[i].kind, items[i].hex) >= 0) { circle(x + CELL_W - 12, y + 11, 6, C_GREEN); icon(I_CHECK, x + CELL_W - 12, y + 11, 7, C_TEXT); }
+		if (items[i].nsfw) { rrect(x + 6, y + 5, 26, 12, 6, rgba(0xb91c1c, 0xe0)); text(x + 9, y + 5.5f, 0.36f, rgba(0xffffff, 255), 0, "18+"); }
+		if (list_find(&g_hist, items[i].kind, items[i].hex) >= 0) { circle(x + CELL_W - 12, y + 11, 6, C_GREEN); icon(I_CHECK, x + CELL_W - 12, y + 11, 7, rgba(0xffffff, 255)); }
 		else if (dl_state_of(items[i].kind, items[i].hex, NULL) >= 0 && dl_state_of(items[i].kind, items[i].hex, NULL) <= Q_SAVING) {
 			circle(x + CELL_W - 12, y + 11, 6, C_CARD2); icon(I_DOWNLOAD, x + CELL_W - 12, y + 11, 7, C_GREEN_L);
 		}
@@ -1789,7 +2026,10 @@ static void install_det(void)
 	if (theme_install_busy()) { toast("Already installing something", C_AMBER); sfx_play(S_ERROR); return; }
 	char path[256];
 	struct stat st;
-	dl_target_path(det.kind, det.name, det.hex, path, sizeof path);
+	// already on the SD card (also under another file name, e.g. from Anemone3DS): use that file
+	int hi = list_find(&g_hist, det.kind, det.hex);
+	if (hi >= 0 && g_hist.e[hi].path[0] && stat(g_hist.e[hi].path, &st) == 0) snprintf(path, sizeof path, "%s", g_hist.e[hi].path);
+	else dl_target_path(det.kind, det.name, det.hex, path, sizeof path);
 	int qs = dl_state_of(det.kind, det.hex, NULL);
 	snprintf(inst_name, sizeof inst_name, "%s", det.name);
 	snprintf(inst_path, sizeof inst_path, "%s", path);
@@ -1860,15 +2100,15 @@ static void draw_install_overlay(void)
 		if (inst_after[0] && !theme_install_busy()) text(160, 206, 0.4f, C_DIM2, C2D_AlignCenter, G_B " Hide (keeps going)");
 	} else if (inst_ui == 2 && g_tinst.job == TJ_SPLASH) {
 		circle(160, 70, 22, C_GREEN);
-		icon(I_CHECK, 160, 70, 18, C_TEXT);
+		icon(I_CHECK, 160, 70, 18, rgba(0xffffff, 255));
 		text(160, 98, 0.62f, C_GREEN_L, C2D_AlignCenter, "Splash installed!");
 		text_wrap(36, 120, 0.42f, C_DIM, 248, 3,
 		          "You'll see it the next time you turn on your 3DS. (In Luma3DS settings, the boot splash must be on.)");
 		button(B_I_LATER, I_CHECK, G_A " OK", 1);
 	} else if (inst_ui == 2) {
 		circle(160, 70, 22, C_GREEN);
-		icon(I_CHECK, 160, 70, 18, C_TEXT);
-		text(160, 98, 0.62f, C_GREEN_L, C2D_AlignCenter, g_tinst.job == TJ_SHUFFLE ? "Shuffle installed!" : "Theme installed!");
+		icon(I_CHECK, 160, 70, 18, rgba(0xffffff, 255));
+		text(160, 98, 0.62f, C_GREEN_L, C2D_AlignCenter, g_tinst.job == TJ_SHUFFLE ? "Shuffle installed!" : inst_mode == TM_BGMONLY ? "Music installed!" : "Theme installed!");
 		text_wrap(36, 120, 0.42f, C_DIM, 248, 2, envIsHomebrew() ?
 		          "To see it, Themora closes and the console restarts." :
 		          "To see it, Themora closes and the power menu opens. Press HOME there.");
@@ -1876,7 +2116,7 @@ static void draw_install_overlay(void)
 		button(B_I_LATER, I_BACK, G_B " Later (START > Exit)", 0);
 	} else {
 		circle(160, 70, 22, C_RED);
-		icon(I_X, 160, 70, 18, C_TEXT);
+		icon(I_X, 160, 70, 18, rgba(0xffffff, 255));
 		text(160, 98, 0.62f, C_RED, C2D_AlignCenter, "Install failed");
 		text_wrap(36, 122, 0.42f, C_TEXT, 248, 4, g_tinst.msg);
 		button(B_I_LATER, I_BACK, G_A " OK", 0);
@@ -1949,7 +2189,8 @@ static void draw_bottom_detail(void)
 		button(B_D_DL, I_CLOCK, "Waiting in queue...", 2);
 	} else {
 		bool have = list_find(&g_hist, det.kind, det.hex) >= 0;
-		button(B_D_DL, have ? I_CHECK : I_DOWNLOAD, det_loading ? "Loading..." : have ? "Downloaded - get again" : "Download", det_loading ? 3 : have ? 2 : 1);
+		if (det.hex[0] == '~') button(B_D_DL, I_CHECK, "On your SD card", 2);
+		else button(B_D_DL, have ? I_CHECK : I_DOWNLOAD, det_loading ? "Loading..." : have ? "Downloaded - get again" : "Download", det_loading ? 3 : have ? 2 : 1);
 	}
 	bool fav = list_find(&g_favs, det.kind, det.hex) >= 0;
 	button(B_D_FAV, fav ? I_HEART : I_HEART_O, fav ? "Favorited" : "Favorite", fav ? 2 : 0);
@@ -2636,7 +2877,7 @@ static void draw_bottom_pick(void)
 		else if (p->state == 3) rframe(p->x, y, p->w, PK_CH, 12, 1.2f, C_GREEN, bg);
 		float tx = p->x + 10;
 		if (p->dot) { circle(tx + 5, y + PK_CH / 2, 6, p->dot); tx += 16; }
-		u32 fg = p->state == 3 ? C_GREEN_L : C_TEXT;
+		u32 fg = p->state == 3 ? C_GREEN_L : p->state == 1 || p->state == 2 ? rgba(0xffffff, 255) : C_TEXT;
 		text_fit(tx, y + 3.5f, 0.5f, fg, 0, p->x + p->w - tx - 8, p->label);
 	}
 	if (pk_row == R_TAG && pk_n <= 3) {
@@ -2827,7 +3068,7 @@ static void draw_bottom_queue(void)
 }
 
 // ================================================================ MENU
-enum { MI_FAVS, MI_HIST, MI_QUEUE, MI_ACCOUNT, MI_THEME, MI_SOUND, MI_SFX, MI_BGM, MI_BADGES, MI_PATREON, MI_ABOUT, MI_EXIT, MI_COUNT };
+enum { MI_FAVS, MI_HIST, MI_QUEUE, MI_ACCOUNT, MI_THEME, MI_LIGHT, MI_SOUND, MI_SFX, MI_BGM, MI_BADGES, MI_PATREON, MI_ABOUT, MI_EXIT, MI_COUNT };
 static Rect B_M_UPD = { 192, 2, 126, 24 };
 static int msel, mscroll;
 static void open_update(void);
@@ -2882,7 +3123,7 @@ static void draw_bottom_menu(void)
 			button(B_M_UPD, I_DOWNLOAD, lab, 1);
 		}
 	}
-	static const int ic[MI_COUNT] = { I_HEART, I_CHECK, I_DOWNLOAD, I_USER, I_STAR, I_SOUND, I_SOUND, I_MUSIC, I_BADGE, I_HEART, I_INFO, I_EXIT };
+	static const int ic[MI_COUNT] = { I_HEART, I_CHECK, I_DOWNLOAD, I_USER, I_STAR, I_STAR, I_SOUND, I_SOUND, I_MUSIC, I_BADGE, I_HEART, I_INFO, I_EXIT };
 	if (msel < mscroll) mscroll = msel;
 	if (msel >= mscroll + MN_VIS) mscroll = msel - MN_VIS + 1;
 	for (int i = mscroll; i < MI_COUNT && i < mscroll + MN_VIS; i++) {
@@ -2897,6 +3138,7 @@ static void draw_bottom_menu(void)
 		case MI_QUEUE: snprintf(lab, sizeof lab, "Download queue"); snprintf(val, sizeof val, "%d active", dl_pending()); break;
 		case MI_ACCOUNT: snprintf(lab, sizeof lab, "Account / NSFW login"); snprintf(val, sizeof val, "%s", logged_in ? g_set.user : "Not logged in"); break;
 		case MI_THEME: snprintf(lab, sizeof lab, "App theme"); snprintf(val, sizeof val, "< %s >", ui_theme_name(g_ui_theme)); break;
+		case MI_LIGHT: snprintf(lab, sizeof lab, "Light mode"); snprintf(val, sizeof val, "%s", g_set.light_mode ? "On" : "Off"); break;
 		case MI_SOUND: snprintf(lab, sizeof lab, "UI sound style"); snprintf(val, sizeof val, "%s", SFX_VARIANT_NAME[g_set.sound_variant]); break;
 		case MI_SFX: snprintf(lab, sizeof lab, "UI sounds"); snprintf(val, sizeof val, "%s", g_set.sound_on ? "On" : "Off"); break;
 		case MI_BGM: snprintf(lab, sizeof lab, "Auto-play BGM in details"); snprintf(val, sizeof val, "%s", g_set.autoplay_bgm ? "On" : "Off"); break;
@@ -2933,6 +3175,12 @@ static void menu_activate(int i, bool *quit)
 	case MI_QUEUE: mode = M_QUEUE; sfx_play(S_OPEN); break;
 	case MI_ACCOUNT: open_account(); break;
 	case MI_THEME: set_theme(g_ui_theme + 1); break;
+	case MI_LIGHT:
+		g_set.light_mode = !g_set.light_mode;
+		ui_set_light(g_set.light_mode);
+		settings_save();
+		sfx_play(S_TOGGLE);
+		break;
 	case MI_SOUND:
 		g_set.sound_variant = (g_set.sound_variant + 1) % SV_COUNT;
 		sfx_set_variant(g_set.sound_variant);
@@ -3371,8 +3619,8 @@ static void list_install(const Entry *e)
 }
 
 // ---- "how to install" choice for themes (like Anemone3DS: with or without music, or into a shuffle)
-static int imenu;            // 0 hidden, 1 from the details page, 2 from the Downloaded list
-static Rect B_IM1 = { 28, 58, 264, 38 }, B_IM2 = { 28, 102, 264, 38 }, B_IM3 = { 28, 146, 264, 32 }, B_IMC = { 28, 190, 264, 30 };
+static int imenu;            // (declared above too) 0 hidden, 1 from the details page, 2 from the Downloaded list
+static Rect B_IM1 = { 28, 50, 264, 32 }, B_IM2 = { 28, 86, 264, 32 }, B_IM4 = { 28, 122, 264, 32 }, B_IM3 = { 28, 158, 264, 28 }, B_IMC = { 28, 192, 264, 28 };
 static void install_det(void);
 
 static void draw_install_menu(void)
@@ -3382,9 +3630,10 @@ static void draw_install_menu(void)
 	rect(0, 0, 320, 240, rgba(0x000000, 0xb0));
 	rrect(16, 14, 288, 214, 14, C_CARD);
 	text_fit(160, 24, 0.5f, C_TEXT, C2D_AlignCenter, 260, e ? e->name : det.name);
-	text(160, 40, 0.4f, C_DIM, C2D_AlignCenter, "How do you want to install it?");
+	text(160, 34, 0.4f, C_DIM, C2D_AlignCenter, "How do you want to install it?");
 	button(B_IM1, I_MUSIC, G_A " Install with music", 1);
 	button(B_IM2, I_STOP, G_Y " Install without music", 0);
+	button(B_IM4, I_MUSIC, G_R " Music only (keep current theme)", 0);
 	if (e) {
 		bool in = shuf_find(e->hex) >= 0;
 		button(B_IM3, I_LIST, in ? G_X " Remove from shuffle" : G_X " Add to shuffle", in ? 2 : 0);
@@ -3401,19 +3650,285 @@ static bool input_install_menu(u32 down, touchPosition tp)
 	int pick = -1;
 	if ((down & KEY_A) || (t && hit(B_IM1, tp))) pick = 0;
 	else if ((down & KEY_Y) || (t && hit(B_IM2, tp))) pick = 1;
+	else if ((down & KEY_R) || (t && hit(B_IM4, tp))) pick = 2;
 	else if (e && ((down & KEY_X) || (t && hit(B_IM3, tp)))) { imenu = 0; shuf_toggle(e); return true; }
 	else if ((down & KEY_B) || (t && hit(B_IMC, tp))) { imenu = 0; sfx_play(S_BACK); return true; }
 	if (pick >= 0) {
 		imenu = 0;
-		inst_nobgm = pick == 1;
+		inst_mode = pick == 1 ? TM_NOBGM : pick == 2 ? TM_BGMONLY : TM_FULL;
 		if (from == 1) install_det();
 		else list_install(e);
 	}
 	return true;
 }
 
+// ---- SD card scan: like Anemone3DS, the Downloaded list shows everything in /Themes, /Splashes and
+// /Badges (zips and unpacked folders), not only what Themora downloaded. Runs in its own thread;
+// names and authors come from each item's info.smdh.
+#define SCAN_MAX LIST_MAX
+static Entry *sc_found;
+static int sc_n;
+static char (*sc_known)[256];   // history paths when the scan started (skips reading their SMDH)
+static int sc_known_n;
+static volatile int sc_state;   // 0 idle, 1 scanning, 2 finished (main merges), 3 merged
+static Thread sc_th;
+
+static void u16_to_u8(const u8 *s16, int maxch, char *out, size_t cap)
+{
+	size_t o = 0;
+	for (int i = 0; i < maxch; i++) {
+		u32 c = s16[i * 2] | s16[i * 2 + 1] << 8;
+		if (!c) break;
+		if (c == 10 || c == 13) c = 32;
+		if (c < 0x80) { if (o + 1 < cap) out[o++] = c; }
+		else if (c < 0x800) { if (o + 2 < cap) { out[o++] = 0xC0 | c >> 6; out[o++] = 0x80 | (c & 63); } }
+		else if (o + 3 < cap) { out[o++] = 0xE0 | c >> 12; out[o++] = 0x80 | (c >> 6 & 63); out[o++] = 0x80 | (c & 63); }
+	}
+	out[o] = 0;
+}
+
+static u32 path_hash(const char *p)
+{
+	u32 h = 2166136261u;
+	for (; *p; p++) { u8 c = *p; if (c >= 'A' && c <= 'Z') c += 32; h = (h ^ c) * 16777619u; }
+	return h;
+}
+
+// "Name by Creator (12345).zip" / "Name (Themezer-ABC).zip" -> name and creator
+static void name_from_file(const char *fn, size_t len, Entry *e)
+{
+	char t[256];
+	snprintf(t, sizeof t, "%.*s", (int)len, fn);
+	size_t n = strlen(t);
+	if (n > 2 && t[n - 1] == ')') {
+		char *o = strrchr(t, '(');
+		if (o && o > t && o[-1] == ' ') { o[-1] = 0; n = strlen(t); }
+	}
+	char *by = NULL;
+	for (char *q = strstr(t, " by "); q; q = strstr(q + 1, " by ")) by = q;
+	if (by && by > t && by[4]) { *by = 0; snprintf(e->creator, sizeof e->creator, "%s", by + 4); }
+	snprintf(e->name, sizeof e->name, "%s", t);
+}
+
+// The SMDH title/author of a theme or splash (English, else Japanese). False if it has none.
+static bool smdh_names(const char *path, char *name, size_t ncap, char *author, size_t acap)
+{
+	size_t n = 0;
+	u8 *sm = zip_entry(path, "info.smdh", 0x4000, &n);
+	bool ok = false;
+	if (sm && n >= 0x2000 && !memcmp(sm, "SMDH", 4)) {
+		char t[96], a[48];
+		for (int lang = 1; lang >= 0 && !ok; lang--) {
+			const u8 *ent = sm + 8 + 0x200 * lang;
+			u16_to_u8(ent, 64, t, sizeof t);
+			u16_to_u8(ent + 0x180, 64, a, sizeof a);
+			if (t[0]) { snprintf(name, ncap, "%s", t); snprintf(author, acap, "%s", a); ok = true; }
+		}
+	}
+	free(sm);
+	return ok;
+}
+
+// "Name by Creator (876).zip": the number is the item's Theme Plaza id (how Anemone3DS names them)
+static bool plaza_id_of(const char *path, char *id, size_t cap)
+{
+	const char *f = strrchr(path, '/');
+	f = f ? f + 1 : path;
+	size_t n = strlen(f);
+	if (n > 4 && !strcasecmp(f + n - 4, ".zip")) n -= 4;
+	if (n < 5 || f[n - 1] != ')') return false;
+	size_t i = n - 1;
+	while (i > 0 && f[i - 1] >= '0' && f[i - 1] <= '9') i--;
+	size_t digits = n - 1 - i;
+	if (!digits || digits > 9 || i < 2 || f[i - 1] != '(' || f[i - 2] != ' ') return false;
+	snprintf(id, cap, "%.*s", (int)digits, f + i);
+	return true;
+}
+
+static bool *sc_needname;   // per sc_found: new, name only from its file name so far
+
+static void scan_dir(const char *dir, int kind)
+{
+	DIR *d = opendir(dir);
+	if (!d) return;
+	struct dirent *de;
+	while ((de = readdir(d)) && sc_n < SCAN_MAX && !quitting) {
+		bg_pause_wait();
+		if (de->d_name[0] == '.') continue;
+		char path[256];
+		snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+		size_t nl = strlen(de->d_name);
+		bool dir_ent = de->d_type == DT_DIR, is_zip = false;
+		struct stat st;
+		if (de->d_type == DT_UNKNOWN) {
+			if (stat(path, &st) != 0) continue;
+			dir_ent = S_ISDIR(st.st_mode);
+		}
+		if (!dir_ent) is_zip = nl > 4 && !strcasecmp(de->d_name + nl - 4, ".zip");
+		if (!dir_ent && !is_zip) continue;
+		if (kind == K_BADGE && !dir_ent) continue;
+		bool known = false;
+		for (int i = 0; i < sc_known_n && !known; i++) known = !strcasecmp(sc_known[i], path);
+		Entry *e = &sc_found[sc_n];
+		memset(e, 0, sizeof *e);
+		e->kind = kind;
+		snprintf(e->path, sizeof e->path, "%s", path);
+		sc_needname[sc_n] = false;
+		if (!known) {
+			// (only new items cost a stat: the list already knows the rest)
+			if (dir_ent && kind != K_BADGE) {
+				// an unpacked theme/splash folder needs its data file
+				char f[320];
+				struct stat fs;
+				snprintf(f, sizeof f, "%s/%s", path, kind == K_THEME ? "body_LZ.bin" : "splash.bin");
+				bool ok = stat(f, &fs) == 0;
+				if (!ok && kind == K_SPLASH) { snprintf(f, sizeof f, "%s/splashbottom.bin", path); ok = stat(f, &fs) == 0; }
+				if (!ok) continue;
+			}
+			if (stat(path, &st) == 0) e->time = (u64)st.st_mtime;
+			snprintf(e->hex, sizeof e->hex, "~%08lx", (unsigned long)path_hash(path));
+			name_from_file(de->d_name, is_zip ? nl - 4 : nl, e);
+			sc_needname[sc_n] = kind != K_BADGE;
+		}
+		sc_n++;
+	}
+	closedir(d);
+}
+
+static volatile bool sc_running;
+static void scan_thread(void *arg)
+{
+	(void)arg;
+	u64 t0 = osGetTime();
+	sc_n = 0;
+	scan_dir("sdmc:/Themes", K_THEME);
+	int nt = sc_n;
+	scan_dir("sdmc:/Splashes", K_SPLASH);
+	int ns = sc_n - nt;
+	scan_dir("sdmc:/Badges", K_BADGE);
+	tlog("SCAN %d themes, %d splashes, %d badges in %d ms", nt, ns, sc_n - nt - ns, (int)(osGetTime() - t0));
+	// 1) the list gets everything right away (names from the file names)
+	sc_state = 2;
+	while (sc_state == 2 && !quitting) svcSleepThread(20 * 1000000LL);
+	// 2) then the real names from each new item's info.smdh, slowly, so the SD card stays free for pictures
+	t0 = osGetTime();
+	int got = 0;
+	for (int j = 0; j < sc_n && !quitting; j++) {
+		if (!sc_needname[j]) continue;
+		bg_pause_wait();
+		Entry *e = &sc_found[j];
+		char nm[sizeof e->name], au[sizeof e->creator];
+		if (smdh_names(e->path, nm, sizeof nm, au, sizeof au)) {
+			snprintf(e->name, sizeof e->name, "%s", nm);
+			if (au[0]) snprintf(e->creator, sizeof e->creator, "%s", au);
+			got++;
+		} else sc_needname[j] = false;
+		svcSleepThread(15 * 1000000LL);
+	}
+	tlog("SCAN names: %d read in %d ms", got, (int)(osGetTime() - t0));
+	if (got) {
+		sc_state = 4;   // main copies the names over
+		while (sc_state == 4 && !quitting) svcSleepThread(20 * 1000000LL);
+	}
+	static bool trimmed;
+	if (!trimmed) { trimmed = true; t0 = osGetTime(); disk_cache_trim(); tlog("cache size check %d ms", (int)(osGetTime() - t0)); }
+	sc_running = false;
+}
+
+static void scan_start(void)
+{
+	if (sc_running) return;
+	if (sc_th) { threadJoin(sc_th, U64_MAX); threadFree(sc_th); sc_th = NULL; }
+	if (!sc_found) sc_found = malloc(sizeof(Entry) * SCAN_MAX);
+	if (!sc_known) sc_known = malloc(256 * LIST_MAX);
+	if (!sc_needname) sc_needname = malloc(sizeof(bool) * SCAN_MAX);
+	if (!sc_found || !sc_known || !sc_needname) return;
+	sc_known_n = 0;
+	for (int i = 0; i < g_hist.n; i++) if (g_hist.e[i].path[0]) snprintf(sc_known[sc_known_n++], 256, "%s", g_hist.e[i].path);
+	sc_state = 1;
+	sc_running = true;
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	// same priority and core as the picture loaders: it holds the SD lock only briefly, and a
+	// lower priority could leave a waiting preview stuck behind it (priority inversion)
+	bool n3ds = false;
+	APT_CheckNew3DS(&n3ds);
+	sc_th = threadCreate(scan_thread, NULL, 48 * 1024, prio + 1, n3ds ? 2 : -2, false);
+	if (!sc_th) sc_th = threadCreate(scan_thread, NULL, 48 * 1024, prio + 1, -2, false);
+	if (!sc_th) { sc_state = 0; sc_running = false; tlog("SCAN couldn't start a thread"); }
+}
+
+static bool in_sd_dirs(const char *p)
+{
+	return !strncasecmp(p, "sdmc:/Themes/", 13) || !strncasecmp(p, "sdmc:/Splashes/", 15) || !strncasecmp(p, "sdmc:/Badges/", 13);
+}
+
+// (main) merges a finished scan into the Downloaded list
+static void scan_merge(void)
+{
+	if (sc_state == 4) {
+		// the real names arrived
+		for (int j = 0; j < sc_n; j++) {
+			if (!sc_needname[j]) continue;
+			for (int i = 0; i < g_hist.n; i++)
+				if (!strcasecmp(g_hist.e[i].path, sc_found[j].path)) {
+					snprintf(g_hist.e[i].name, sizeof g_hist.e[i].name, "%s", sc_found[j].name);
+					snprintf(g_hist.e[i].creator, sizeof g_hist.e[i].creator, "%s", sc_found[j].creator);
+					break;
+				}
+		}
+		list_save(&g_hist);
+		lv_dirty = true;
+		sc_state = 3;
+		return;
+	}
+	if (sc_state != 2) return;
+	sc_state = 3;
+	bool changed = false;
+	// gone from the SD card: drop (not while it's still downloading)
+	for (int i = g_hist.n - 1; i >= 0; i--) {
+		Entry *e = &g_hist.e[i];
+		if (!e->path[0] || !in_sd_dirs(e->path)) continue;
+		bool found = false;
+		for (int j = 0; j < sc_n && !found; j++) found = !strcasecmp(sc_found[j].path, e->path);
+		if (!found && dl_state_of(e->kind, e->hex, NULL) < 0) { list_remove(&g_hist, i); changed = true; }
+	}
+	// new on the SD card: add
+	for (int j = 0; j < sc_n && g_hist.n < LIST_MAX; j++) {
+		bool known = false;
+		for (int i = 0; i < g_hist.n && !known; i++) known = !strcasecmp(g_hist.e[i].path, sc_found[j].path);
+		if (!known && sc_found[j].hex[0]) { g_hist.e[g_hist.n++] = sc_found[j]; changed = true; }
+	}
+	if (changed) { list_save(&g_hist); lv_dirty = true; }
+	tlog("SCAN merged: list now %d items", g_hist.n);
+}
+
+static bool is_sd_only(const Entry *e) { return e->hex[0] == '~'; }
+
+// An item found on the SD card: with a Theme Plaza id in its file name it gets the normal details
+// page (checked: the name Theme Plaza sends must match), otherwise straight to installing.
+static void open_sd_item(Entry *e)
+{
+	char id[16], hex[12];
+	if (plaza_id_of(e->path, id, sizeof id)) {
+		snprintf(hex, sizeof hex, "P%s", id);
+		open_detail_id(e->kind, hex, e->name, M_LIST);
+		snprintf(det_verify_path, sizeof det_verify_path, "%s", e->path);
+		snprintf(det_verify_name, sizeof det_verify_name, "%s", e->name);
+		Entry fe = { 0 };
+		const char *f = strrchr(e->path, '/');
+		f = f ? f + 1 : e->path;
+		size_t n = strlen(f);
+		name_from_file(f, n > 4 && !strcasecmp(f + n - 4, ".zip") ? n - 4 : n, &fe);
+		snprintf(det_verify_name2, sizeof det_verify_name2, "%s", fe.name);
+		return;
+	}
+	open_local_detail(e, M_LIST);
+}
+
 void open_list(List *l)
 {
+	if (l == &g_hist) scan_start();
 	cur_list = l;
 	lsel = lscroll = 0;
 	del_idx = -1;
@@ -3530,7 +4045,7 @@ static void draw_bottom_list(void)
 			char nb[4];
 			snprintf(nb, sizeof nb, "%d", shuf_find(e->hex) + 1);
 			circle(ix, y + 15, 10, C_GREEN);
-			text(ix, y + 8, 0.42f, C_TEXT, C2D_AlignCenter, nb);
+			text(ix, y + 8, 0.42f, rgba(0xffffff, 255), C2D_AlignCenter, nb);
 			ix -= 24;
 		}
 		if (fav) icon(I_HEART, ix, y + 15, 9, C_PINK);
@@ -3550,6 +4065,7 @@ static void draw_bottom_list(void)
 	}
 
 	button(B_L_BACK, I_BACK, "Back", 0);
+	if (hist && sc_running) spinner(B_L_TAB.x + 10, B_L_TAB.y + 12, 6, C_GREEN);
 	snprintf(m, sizeof m, "< %s (%d) >", LTAB_NAME[ltab], lv_n);
 	rrect(B_L_TAB.x, B_L_TAB.y, B_L_TAB.w, B_L_TAB.h, 8, C_CARD);
 	text_fit(B_L_TAB.x + B_L_TAB.w / 2, B_L_TAB.y + 4, 0.46f, C_TEXT, C2D_AlignCenter, B_L_TAB.w - 8, m);
@@ -3708,6 +4224,9 @@ int main(int argc, char **argv)
 	ui_init();
 
 	store_init();
+	// (2.2.8 test builds had "Light" / "Light Blue" as themes 9 and 10: now Light mode + a colour)
+	if (g_set.ui_theme == 9 || g_set.ui_theme == 10) { g_set.light_mode = true; g_set.ui_theme -= 9; }
+	ui_set_light(g_set.light_mode);
 	ui_set_theme(g_set.ui_theme);
 	bool snd = sfx_init();
 	sfx_set_variant(g_set.sound_variant);
@@ -3731,6 +4250,7 @@ int main(int argc, char **argv)
 	}
 	cache_init(16u << 20);
 	disk_cache_init(APP_DIR "/imgcache");
+	tlog("startup: caches ready");
 	// (core 1 belongs to the system's Wi-Fi/SD services - leave it alone; core 2 only on New 3DS)
 	bool n3ds = false;
 	APT_CheckNew3DS(&n3ds);
@@ -3779,7 +4299,11 @@ int main(int argc, char **argv)
 		svcGetThreadPriority(&wp, CUR_THREAD_HANDLE);
 		if (tlog_on) threadCreate(watchdog, NULL, 16 * 1024, wp - 2, -2, true);
 	}
+	aptHook(&apt_cookie, apt_hook, NULL);
+	tlog("startup: main loop");
+	scan_start();   // find everything already on the SD card (in the background)
 	while (!quit && aptMainLoop()) {
+		scan_merge();
 		wd_frame++;
 		wd("main: input");
 		g_time = (osGetTime() - t_start) / 1000.0f;
@@ -4008,7 +4532,7 @@ int main(int argc, char **argv)
 			if (down & KEY_B) { mode = detail_from; sfx_play(S_BACK); if (bgm_state) stop_bgm(); }
 			if (mode != M_DETAIL && sfx_state) { tsfx_clear(); sfx_state = 0; sfx_hex[0] = 0; }
 			else {
-				if ((down & KEY_A) && ready) {
+				if ((down & KEY_A) && ready && det.hex[0] != '~') {
 					int st = dl_state_of(det.kind, det.hex, NULL);
 					if (st < 0 || st >= Q_DONE) enqueue(&det); else { mode = M_QUEUE; sfx_play(S_OPEN); }
 				}
@@ -4018,7 +4542,7 @@ int main(int argc, char **argv)
 				if ((down & KEY_L) && ready && det.kind == K_THEME && det.sfx) open_sfx();
 				if (down & KEY_TOUCH) {
 					if (hit(B_D_BACK, tp)) { mode = detail_from; sfx_play(S_BACK); if (bgm_state) stop_bgm(); }
-					else if (hit(B_D_DL, tp) && ready) {
+					else if (hit(B_D_DL, tp) && ready && det.hex[0] != '~') {
 						int st = dl_state_of(det.kind, det.hex, NULL);
 						if (st < 0 || st >= Q_DONE) enqueue(&det); else { mode = M_QUEUE; sfx_play(S_OPEN); }
 					}
@@ -4200,8 +4724,10 @@ int main(int argc, char **argv)
 				if (!ls_moved) {
 					int i = (int)((ls_ty0 - L_TOP + ls_off) / L_H);
 					if (i >= 0 && i < lv_n) {
-						if (i == lsel) open_detail_id(cur_list->e[lv[i]].kind, cur_list->e[lv[i]].hex, cur_list->e[lv[i]].name, M_LIST);
-						else { lsel = i; sfx_play(S_MOVE); }
+						Entry *te = &cur_list->e[lv[i]];
+						if (i != lsel) { lsel = i; sfx_play(S_MOVE); }
+						else if (is_sd_only(te)) open_sd_item(te);
+						else open_detail_id(te->kind, te->hex, te->name, M_LIST);
 					}
 					ls_vel = 0;
 				}
@@ -4241,7 +4767,11 @@ int main(int argc, char **argv)
 					break;
 				}
 			} else if (e && ((down & KEY_X) || (t && hit(B_L_DEL, tp)))) { list_delete(lv[lsel]); lv_dirty = true; break; }
-			if (e && ((down & KEY_A) || (!hist && t && hit(B_L_OPEN, tp)))) { open_detail_id(e->kind, e->hex, e->name, M_LIST); break; }
+			if (e && ((down & KEY_A) || (!hist && t && hit(B_L_OPEN, tp)))) {
+				if (is_sd_only(e)) open_sd_item(e);
+				else open_detail_id(e->kind, e->hex, e->name, M_LIST);
+				break;
+			}
 			break;
 		}
 		case M_ACCOUNT: {

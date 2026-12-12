@@ -1,6 +1,7 @@
 // Theme / shuffle / splash installer. Uses the publicly documented layout (3dbrew: Home Menu
 // SaveData.dat, ThemeManage.bin, BodyCache.bin, BodyCache_rd.bin, BgmCache*.bin). Independent implementation.
 #include "install.h"
+#include "cache.h"
 #include <minizip/unzip.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,7 @@ static Thread th;
 static volatile bool running;
 static char paths[SHUFFLE_MAX][300];
 static int npaths;
-static bool no_bgm;   // single theme: leave the music out
+static int t_mode;   // single theme: TM_FULL, TM_NOBGM or TM_BGMONLY
 
 static void fail(const char *m)
 {
@@ -112,18 +113,53 @@ static void backup_savedata(const u8 *buf, u32 size)
 
 typedef struct { u8 *body, *bgm; u32 body_size, bgm_size; } ThemeData;
 
-static bool read_theme(const char *path, ThemeData *t, bool skip_bgm)
+// A theme/splash is either a zip or an unpacked folder (as Anemone3DS and others leave them in /Themes).
+typedef struct { unzFile uz; char dir[256]; } Src;
+static bool src_open(Src *s, const char *path)
+{
+	memset(s, 0, sizeof *s);
+	struct stat st;
+	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) { snprintf(s->dir, sizeof s->dir, "%s", path); return true; }
+	s->uz = zip_open_fast(path);
+	return s->uz != NULL;
+}
+static void src_close(Src *s) { if (s->uz) unzClose(s->uz); s->uz = NULL; }
+static u8 *src_read(Src *s, const char *name, u32 max, u32 *size, bool *too_big)
+{
+	if (s->uz) return zip_read(s->uz, name, max, size, too_big);
+	*size = 0;
+	char f[320];
+	snprintf(f, sizeof f, "%s/%s", s->dir, name);
+	FILE *fp = fopen(f, "rb");
+	if (!fp) return NULL;
+	fseek(fp, 0, SEEK_END);
+	long n = ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+	if (n < 0 || (u32)n > max) { fclose(fp); *too_big = n > 0; return NULL; }
+	u8 *buf = malloc(n ? n : 1);
+	if (buf && fread(buf, 1, n, fp) != (size_t)n) { free(buf); buf = NULL; }
+	fclose(fp);
+	if (buf) *size = n;
+	return buf;
+}
+
+static bool read_theme(const char *path, ThemeData *t, bool want_body, bool want_bgm)
 {
 	memset(t, 0, sizeof *t);
 	bool too_big = false;
-	unzFile uz = unzOpen64(path);
-	if (!uz) { fail("Couldn't open the theme zip"); return false; }
-	t->body = zip_read(uz, "body_LZ.bin", BODY_MAX, &t->body_size, &too_big);
-	if (!t->body) { unzClose(uz); fail(too_big ? "Theme body is too large for the HOME Menu" : "This zip has no body_LZ.bin"); return false; }
+	Src src;
+	LightLock_Lock(&g_sdlk);
+	if (!src_open(&src, path)) { LightLock_Unlock(&g_sdlk); fail("Couldn't open the theme"); return false; }
+	if (want_body) {
+		t->body = src_read(&src, "body_LZ.bin", BODY_MAX, &t->body_size, &too_big);
+		if (!t->body) { src_close(&src); LightLock_Unlock(&g_sdlk); fail(too_big ? "Theme body is too large for the HOME Menu" : "This theme has no body_LZ.bin"); return false; }
+	}
 	too_big = false;
-	if (!skip_bgm) t->bgm = zip_read(uz, "bgm.bcstm", BGM_MAX, &t->bgm_size, &too_big);
-	unzClose(uz);
+	if (want_bgm) t->bgm = src_read(&src, "bgm.bcstm", BGM_MAX, &t->bgm_size, &too_big);
+	src_close(&src);
+	LightLock_Unlock(&g_sdlk);
 	if (too_big) { free(t->body); t->body = NULL; fail("Theme music is too large (over 3.3 MB) - the HOME Menu can't play it"); return false; }
+	if (!want_body && !t->bgm) { fail("This theme has no music (bgm.bcstm)"); return false; }
 	return true;
 }
 
@@ -160,22 +196,39 @@ static void theme_thread(void *arg)
 	manage = calloc(1, MANAGE_SIZE);
 	if (!manage) { fail("Out of memory"); goto out; }
 	if (R_SUCCEEDED(open_rw(theme, "/ThemeManage.bin", MANAGE_SIZE, &h))) { FSFILE_Read(h, &n, 0, manage, MANAGE_SIZE); FSFILE_Close(h); h = 0; }
-	memset(manage, 0, 8);
+	if (shuffle || t_mode != TM_BGMONLY) memset(manage, 0, 8);
 	manage[0] = 1;
 	manage[0x10] = 0xFF;
 	manage[0x14] = 0x01;
 	manage[0x18] = 0xFF;
 	manage[0x1D] = 0x02;
-	memset(manage + 0x338, 0, 4 * SHUFFLE_MAX);   // shuffle body sizes
-	memset(manage + 0x360, 0, 4 * SHUFFLE_MAX);   // shuffle BGM sizes
+	if (shuffle || t_mode != TM_BGMONLY) {
+		memset(manage + 0x338, 0, 4 * SHUFFLE_MAX);   // shuffle body sizes
+		memset(manage + 0x360, 0, 4 * SHUFFLE_MAX);   // shuffle BGM sizes
+	}
 
+	if (!shuffle && t_mode == TM_BGMONLY) {
+		// only swap the music of the custom theme that's on now
+		u32 cur_body = manage[0x08] | manage[0x09] << 8 | manage[0x0A] << 16 | (u32)manage[0x0B] << 24;
+		if (save[0x13BD] != 3 || save[0x141B] || !cur_body) { fail("Music only works on top of a custom theme. Install a theme first, then its music."); goto out; }
+		doing("Unpacking the music...");
+		if (!read_theme(paths[0], &td[0], false, true)) goto out;
+		doing("Writing the music...");
+		if (!write_at(theme, "/BgmCache.bin", BGM_MAX, 0, td[0].bgm, td[0].bgm_size)) { fail("Couldn't write BgmCache.bin"); goto out; }
+		put32(manage + 0x0C, td[0].bgm_size);
+		doing("Finishing up...");
+		if (!write_at(theme, "/ThemeManage.bin", MANAGE_SIZE, 0, manage, MANAGE_SIZE)) { fail("Couldn't write ThemeManage.bin"); goto out; }
+		snprintf(g_tinst.msg, sizeof g_tinst.msg, "Music installed");
+		g_tinst.state = TI_DONE;
+		goto out;
+	}
 	// ---- theme files first, so a failure never leaves HOME Menu pointing at a half-written theme
 	memset(save + 0x13B8, 0, 8);        // current theme entry
 	memset(save + 0x13C0, 0, 8 * 10);   // shuffle theme entries
 	memset(save + 0x1410, 0, 10);       // shuffle BGM flags
 	if (!shuffle) {
 		doing("Unpacking the theme...");
-		if (!read_theme(paths[0], &td[0], no_bgm)) goto out;
+		if (!read_theme(paths[0], &td[0], true, t_mode != TM_NOBGM)) goto out;
 		tstep("read zip");
 		doing("Writing the theme...");
 		if (!write_at(theme, "/BodyCache.bin", BODY_MAX, 0, td[0].body, td[0].body_size)) { fail("Couldn't write BodyCache.bin"); goto out; }
@@ -195,7 +248,7 @@ static void theme_thread(void *arg)
 			char w[64];
 			snprintf(w, sizeof w, "Theme %d of %d: unpacking...", i + 1, npaths);
 			doing(w);
-			if (!read_theme(paths[i], &td[i], false)) goto out;
+			if (!read_theme(paths[i], &td[i], true, true)) goto out;
 			snprintf(w, sizeof w, "Theme %d of %d: writing...", i + 1, npaths);
 			doing(w);
 			char bgm_name[32];
@@ -253,11 +306,13 @@ static void splash_thread(void *arg)
 	bool big = false;
 	t_last = osGetTime();
 	doing("Unpacking the splash...");
-	unzFile uz = unzOpen64(paths[0]);
-	if (!uz) { fail("Couldn't open the splash zip"); goto out; }
-	top = zip_read(uz, "splash.bin", 0x80000, &tn, &big);
-	bot = zip_read(uz, "splashbottom.bin", 0x80000, &bn, &big);
-	unzClose(uz);
+	Src src;
+	LightLock_Lock(&g_sdlk);
+	if (!src_open(&src, paths[0])) { LightLock_Unlock(&g_sdlk); fail("Couldn't open the splash"); goto out; }
+	top = src_read(&src, "splash.bin", 0x80000, &tn, &big);
+	bot = src_read(&src, "splashbottom.bin", 0x80000, &bn, &big);
+	src_close(&src);
+	LightLock_Unlock(&g_sdlk);
 	if (!top && !bot) { fail("This zip has no splash.bin or splashbottom.bin"); goto out; }
 	doing("Writing to /luma/...");
 	mkdir("sdmc:/luma", 0777);
@@ -296,10 +351,10 @@ static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex,
 	if (!th) { running = false; fail("Couldn't start the installer"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
 }
 
-void theme_install_start(const char *path, const char *hex, const char *name, bool without_music)
+void theme_install_start(const char *path, const char *hex, const char *name, int mode)
 {
 	if (running) return;
-	no_bgm = without_music;
+	t_mode = mode;
 	snprintf(paths[0], sizeof paths[0], "%s", path);
 	npaths = 1;
 	start(TJ_THEME, theme_thread, NULL, 5, hex, name);

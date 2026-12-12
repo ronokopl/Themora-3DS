@@ -114,5 +114,41 @@ bool img_decode(const u8 *data, size_t len, int maxdim, Pixels *out)
 	memset(out, 0, sizeof *out);
 	if (len > 3 && data[0] == 0xFF && data[1] == 0xD8) return decode_jpeg(data, len, maxdim, out);
 	if (len > 8 && !memcmp(data, "\x89PNG", 4)) return decode_png(data, len, maxdim, out);
+	if (len > 12 && !memcmp(data, IMG_RAW_MAGIC, 8)) {
+		// already-decoded pixels: magic, u16 w, u16 h, then w*h u32 (made by img_raw_encode)
+		u16 w, h;
+		memcpy(&w, data + 8, 2); memcpy(&h, data + 10, 2);
+		if (!w || !h || len < 12 + (size_t)w * h * 4) return false;
+		Pixels src = { (u32 *)(data + 12), w, h };
+		return img_fit(&src, maxdim, maxdim, out);
+	}
 	return false;
+}
+
+u8 *img_raw_encode(const Pixels *p, size_t *len)
+{
+	*len = 12 + (size_t)p->w * p->h * 4;
+	u8 *d = malloc(*len);
+	if (!d) return NULL;
+	u16 w = p->w, h = p->h;
+	memcpy(d, IMG_RAW_MAGIC, 8);
+	memcpy(d + 8, &w, 2); memcpy(d + 10, &h, 2);
+	memcpy(d + 12, p->px, (size_t)p->w * p->h * 4);
+	return d;
+}
+
+u8 *img_jpeg_encode(const Pixels *p, int quality, size_t *len)
+{
+	tjhandle tj = tjInitCompress();
+	if (!tj) return NULL;
+	unsigned char *out = NULL;
+	unsigned long n = 0;
+	u8 *r = NULL;
+	if (tjCompress2(tj, (const u8 *)p->px, p->w, 0, p->h, TJPF_ABGR, &out, &n, TJSAMP_420, quality, TJFLAG_FASTDCT) == 0 && n) {
+		r = malloc(n);
+		if (r) { memcpy(r, out, n); *len = n; }
+	}
+	tjFree(out);
+	tjDestroy(tj);
+	return r;
 }

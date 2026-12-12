@@ -15,7 +15,7 @@ typedef struct {
 	u64 time;         // seconds since 1970
 } Entry;
 
-#define LIST_MAX 400
+#define LIST_MAX 1000
 
 typedef struct { Entry *e; int n; const char *file; } List;
 
@@ -26,6 +26,7 @@ typedef struct {
 	bool sound_on;
 	bool autoplay_bgm;
 	int ui_theme;
+	bool light_mode;
 	char cookie[2048];
 	char user[48];
 	char nsfw_mode[16];

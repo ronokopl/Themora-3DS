@@ -22,8 +22,10 @@ void ui_init(void);
 // App color themes (accent + tinted neutrals)
 extern u32 P_BG, P_CARD, P_ACC, P_ACC_HI, P_ACC_L, P_ACC_DARK, P_ACC_DD, P_GLOW;   // raw 0xRRGGBB for rgba()
 extern int g_ui_theme;
+extern bool g_ui_light;   // a light app theme (dark text)
 extern const int UI_THEME_COUNT;
 void ui_set_theme(int t);
+void ui_set_light(bool on);   // light mode: any colour theme on a light background
 const char *ui_theme_name(int t);
 u32 ui_theme_accent(int t);
 void ui_exit(void);

@@ -22,7 +22,8 @@ typedef struct {
 } ThemeInstall;
 
 extern ThemeInstall g_tinst;
-void theme_install_start(const char *zip_path, const char *hex, const char *name, bool without_music);
+enum { TM_FULL, TM_NOBGM, TM_BGMONLY };
+void theme_install_start(const char *zip_path, const char *hex, const char *name, int mode);
 void shuffle_install_start(const char *const *zip_paths, int n);
 void splash_install_start(const char *zip_path, const char *hex, const char *name);
 bool theme_install_busy(void);

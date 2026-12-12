@@ -11,3 +11,9 @@ bool img_decode(const u8 *data, size_t len, int maxdim, Pixels *out);
 // Area-averaged copy that fits inside maxw x maxh (never upscales).
 bool img_fit(const Pixels *src, int maxw, int maxh, Pixels *out);
 void img_free(Pixels *p);
+
+// Pixels passed around as "file" bytes (e.g. a splash screen read straight from the SD card).
+#define IMG_RAW_MAGIC "THMRAWPX"
+u8 *img_raw_encode(const Pixels *p, size_t *len);
+// A small JPEG of the pixels (for caching previews on the SD card).
+u8 *img_jpeg_encode(const Pixels *p, int quality, size_t *len);

@@ -6,6 +6,7 @@
 #include "api.h"
 #include "net.h"
 #include <dirent.h>
+#include "cache.h"
 #include <minizip/unzip.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +99,7 @@ bool rm_tree(const char *path)
 // Extracts every image in the zip straight into dir (no subfolders: Anemone makes one set per folder).
 static int extract_badges(const char *zip, const char *dir, char *err, size_t errlen)
 {
-	unzFile uz = unzOpen64(zip);
+	unzFile uz = zip_open_fast(zip);
 	if (!uz) { snprintf(err, errlen, "Not a valid zip"); return -1; }
 	rm_tree(dir);
 	mkdir(dir, 0777);
@@ -133,7 +134,7 @@ static int extract_badges(const char *zip, const char *dir, char *err, size_t er
 // Checks a theme/splash zip has what Anemone3DS needs.
 static bool zip_has(const char *zip, const char *want1, const char *want2)
 {
-	unzFile uz = unzOpen64(zip);
+	unzFile uz = zip_open_fast(zip);
 	if (!uz) return false;
 	bool ok = unzLocateFile(uz, want1, 2) == UNZ_OK || (want2 && unzLocateFile(uz, want2, 2) == UNZ_OK);
 	unzClose(uz);

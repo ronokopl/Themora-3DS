@@ -1,4 +1,6 @@
 #include "cache.h"
+#include <stdio.h>
+#include <minizip/ioapi.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -129,34 +131,58 @@ static void dpath(const char *key, char *out, size_t cap)
 	snprintf(out, cap, "%s/%08lx%08lx.bin", ddir, (unsigned long)h1, (unsigned long)h2);
 }
 
+// Every SD cache file operation takes g_sdlk: never two threads on the same file at once
+// (writing one file twice at the same time, or removing it while another reads it, can crash the
+// 3DS's file system).
+LightLock g_sdlk = 1;   // (1 = unlocked, same as LightLock_Init)
+
 void disk_cache_init(const char *dir)
 {
+	// nothing slow here: creating folders/files can take seconds each on some SD cards
 	snprintf(ddir, sizeof ddir, "%s", dir);
-	mkdir(ddir, 0777);
-	// add up the size; past the limit start over (simple, and rare)
+	struct stat st;
+	if (stat(ddir, &st) != 0) mkdir(ddir, 0777);
+	dready = true;   // (the size check runs later, in the background: disk_cache_trim)
+}
+
+// Total size of a folder's files in one directory read (the sizes come with the listing; a stat
+// per file is slow on the 3DS, and with hundreds of files it held up the start for many seconds).
+static u64 dir_total(const char *dir)
+{
+	const char *p = strncmp(dir, "sdmc:", 5) ? dir : dir + 5;
+	FS_Archive arc;
+	if (R_FAILED(FSUSER_OpenArchive(&arc, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) return 0;
+	u64 total = 0;
+	Handle h;
+	if (R_SUCCEEDED(FSUSER_OpenDirectory(&h, arc, fsMakePath(PATH_ASCII, p)))) {
+		static FS_DirectoryEntry ent[32];
+		u32 n = 0;
+		while (R_SUCCEEDED(FSDIR_Read(h, &n, 32, ent)) && n)
+			for (u32 i = 0; i < n; i++) if (!(ent[i].attributes & FS_ATTRIBUTE_DIRECTORY)) total += ent[i].fileSize;
+		FSDIR_Close(h);
+	}
+	FSUSER_CloseArchive(arc);
+	return total;
+}
+
+// Past the size limit: the cache starts over. The names are read first and the files removed
+// after (removing files while reading the same folder's listing crashed).
+void disk_cache_trim(void)
+{
+	if (!dready || dir_total(ddir) <= DISK_MAX) return;
 	DIR *d = opendir(ddir);
 	if (!d) return;
-	size_t total = 0;
+	int cap = 2048, n = 0;
+	char (*names)[40] = malloc(sizeof *names * cap);
 	struct dirent *e;
-	char p[300];
-	while ((e = readdir(d))) {
-		struct stat st;
-		snprintf(p, sizeof p, "%s/%s", ddir, e->d_name);
-		if (e->d_name[0] != '.' && stat(p, &st) == 0) total += st.st_size;
-	}
+	while (names && n < cap && (e = readdir(d)))
+		if (e->d_name[0] != '.' && strlen(e->d_name) < 40) snprintf(names[n++], 40, "%s", e->d_name);
 	closedir(d);
-	if (total > DISK_MAX) {
-		d = opendir(ddir);
-		if (d) {
-			while ((e = readdir(d))) {
-				if (e->d_name[0] == '.') continue;
-				snprintf(p, sizeof p, "%s/%s", ddir, e->d_name);
-				remove(p);
-			}
-			closedir(d);
-		}
-	}
-	dready = true;
+	char p[300];
+	LightLock_Lock(&g_sdlk);
+	for (int i = 0; i < n; i++) { snprintf(p, sizeof p, "%s/%s", ddir, names[i]); remove(p); }
+	LightLock_Unlock(&g_sdlk);
+	free(names);
 }
 
 bool disk_cache_has(const char *key)
@@ -165,12 +191,23 @@ bool disk_cache_has(const char *key)
 	char p[160];
 	struct stat st;
 	dpath(key, p, sizeof p);
-	return stat(p, &st) == 0;
+	LightLock_Lock(&g_sdlk);
+	bool r = stat(p, &st) == 0;
+	LightLock_Unlock(&g_sdlk);
+	return r;
 }
 
+static bool disk_get_nolock(const char *key, u8 **data, size_t *len);
 bool disk_cache_get(const char *key, u8 **data, size_t *len)
 {
 	if (!dready) return false;
+	LightLock_Lock(&g_sdlk);
+	bool r = disk_get_nolock(key, data, len);
+	LightLock_Unlock(&g_sdlk);
+	return r;
+}
+static bool disk_get_nolock(const char *key, u8 **data, size_t *len)
+{
 	char p[160];
 	dpath(key, p, sizeof p);
 	FILE *f = fopen(p, "rb");
@@ -200,11 +237,31 @@ void disk_cache_put(const char *key, const u8 *data, size_t len)
 	char p[160], tmp[170];
 	dpath(key, p, sizeof p);
 	snprintf(tmp, sizeof tmp, "%s.tmp", p);
+	LightLock_Lock(&g_sdlk);
 	FILE *f = fopen(tmp, "wb");
-	if (!f) return;
-	u16 k16 = kl;
-	bool ok = fwrite(&k16, 2, 1, f) == 1 && fwrite(key, 1, kl, f) == kl && fwrite(data, 1, len, f) == len;
-	fclose(f);
-	if (ok) { remove(p); ok = rename(tmp, p) == 0; }
-	if (!ok) remove(tmp);
+	if (f) {
+		u16 k16 = kl;
+		bool ok = fwrite(&k16, 2, 1, f) == 1 && fwrite(key, 1, kl, f) == kl && fwrite(data, 1, len, f) == len;
+		fclose(f);
+		if (ok) { remove(p); ok = rename(tmp, p) == 0; }
+		if (!ok) remove(tmp);
+	}
+	LightLock_Unlock(&g_sdlk);
+}
+
+
+static voidpf ZCALLBACK zf_open(voidpf opaque, const void *filename, int mode)
+{
+	(void)opaque; (void)mode;
+	FILE *f = fopen((const char *)filename, "rb");
+	if (f) setvbuf(f, NULL, _IOFBF, 64 * 1024);
+	return f;
+}
+
+unzFile zip_open_fast(const char *path)
+{
+	zlib_filefunc64_def ff;
+	fill_fopen64_filefunc(&ff);
+	ff.zopen64_file = zf_open;
+	return unzOpen2_64(path, &ff);
 }

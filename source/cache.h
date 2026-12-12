@@ -19,3 +19,13 @@ void disk_cache_init(const char *dir);
 bool disk_cache_get(const char *key, u8 **data, size_t *len);
 bool disk_cache_has(const char *key);
 void disk_cache_put(const char *key, const u8 *data, size_t len);
+// Wipes the cache if it has grown past its limit. Call from a background thread.
+void disk_cache_trim(void);
+
+// ---- reading theme zips from the SD card
+// The SD card is much slower when two big files are read at once, so heavy reads take this lock
+// (one at a time). LightLock: not recursive.
+extern LightLock g_sdlk;
+// minizip on a 64 KB stdio buffer (default stdio reads the zip in tiny pieces).
+#include <minizip/unzip.h>
+unzFile zip_open_fast(const char *path);

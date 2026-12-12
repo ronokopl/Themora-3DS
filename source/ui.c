@@ -24,6 +24,7 @@ u32 mix_col(u32 a, u32 b, float t)
 
 u32 P_BG, P_CARD, P_ACC, P_ACC_HI, P_ACC_L, P_ACC_DARK, P_ACC_DD, P_GLOW;
 int g_ui_theme;
+bool g_ui_light;
 
 typedef struct { const char *name; u32 bg, bg2, card, card2, line, dim, dim2, acc, accl; } Palette;
 static const Palette PAL[] = {
@@ -51,11 +52,26 @@ static u32 mix_rgb(u32 a, u32 b, float t)
 	return r;
 }
 
+static bool light_mode;
+void ui_set_light(bool on) { light_mode = on; ui_set_theme(g_ui_theme); }
+
 void ui_set_theme(int t)
 {
 	t = (t % UI_THEME_COUNT + UI_THEME_COUNT) % UI_THEME_COUNT;
 	g_ui_theme = t;
+	Palette lp;
 	const Palette *p = &PAL[t];
+	if (light_mode) {
+		// the same colour on light neutrals (a hint of the accent), dark text, a deeper accent so
+		// it reads on white
+		u32 acc = mix_rgb(p->acc, 0x000000, 0.12f);
+		lp = (Palette){ p->name,
+			mix_rgb(0xf5f5f5, acc, 0.06f), mix_rgb(0xe8e8e8, acc, 0.08f),
+			mix_rgb(0xffffff, acc, 0.02f), mix_rgb(0xe6e6e6, acc, 0.10f), mix_rgb(0xd0d0d0, acc, 0.12f),
+			mix_rgb(0x4a4a52, acc, 0.10f), mix_rgb(0x74747c, acc, 0.10f),
+			acc, mix_rgb(acc, 0x000000, 0.35f) };
+		p = &lp;
+	}
 	P_BG = p->bg;
 	P_CARD = p->card;
 	P_ACC = p->acc;
@@ -69,7 +85,8 @@ void ui_set_theme(int t)
 	C_CARD = rgba(p->card, 255);
 	C_CARD2 = rgba(p->card2, 255);
 	C_LINE = rgba(p->line, 255);
-	C_TEXT = rgba(0xfafaf9, 255);
+	C_TEXT = rgba(light_mode ? 0x1c1917 : 0xfafaf9, 255);
+	g_ui_light = light_mode;
 	C_DIM = rgba(p->dim, 255);
 	C_DIM2 = rgba(p->dim2, 255);
 	C_GREEN = rgba(p->acc, 255);
@@ -450,7 +467,7 @@ void button(Rect r, int ic, const char *label, int style)
 {
 	float rad = r.h / 2 < 12 ? r.h / 2 : 12;
 	u32 bg = style == 1 ? C_GREEN : style == 4 ? rgba(0x7f1d1d, 255) : C_CARD2;
-	u32 fg = style == 3 ? C_DIM2 : C_TEXT;
+	u32 fg = style == 3 ? C_DIM2 : style == 1 || style == 4 ? rgba(0xffffff, 255) : C_TEXT;   // (white on green/red in every theme)
 	if (style == 1) rrect2(r.x, r.y, r.w, r.h, rad, rgba(P_ACC_HI, 255), C_GREEN_D);
 	else rrect(r.x, r.y, r.w, r.h, rad, bg);
 	if (style == 2) { rframe(r.x, r.y, r.w, r.h, rad, 1.5f, C_GREEN, rgba(P_GLOW, 255)); fg = C_GREEN_L; }
