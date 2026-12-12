@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include "api.h"
 #include "badges.h"
+#include "jobs.h"
 #include <dirent.h>
 #include "cache.h"
 #include "dl.h"
@@ -169,6 +170,20 @@ void tlog(const char *fmt, ...)
 	LightLock_Unlock(&tlog_lk);
 }
 
+// how many threads the app uses, of how many the 3DS allows it
+static void log_threads(const char *where)
+{
+	Handle rl;
+	s64 cur = 0, lim = 0;
+	ResourceLimitType t = RESLIMIT_THREAD;
+	if (R_SUCCEEDED(svcGetResourceLimit(&rl, CUR_PROCESS_HANDLE))) {
+		svcGetResourceLimitCurrentValues(&cur, rl, &t, 1);
+		svcGetResourceLimitLimitValues(&lim, rl, &t, 1);
+		svcCloseHandle(rl);
+	}
+	tlog("THREADS %s: %lld used of %lld", where, cur, lim);
+}
+
 static void tlog_flush(void)
 {
 	if (!tlog_on || !tlog_len) return;
@@ -300,15 +315,6 @@ static int fetch_local(const char *url, Buf *b, char *err, size_t errlen)
 	b->data = d; b->len = b->cap = n;
 	return 200;
 }
-
-// ---- pictures to keep on the SD card, written later: creating a file can take seconds on some
-// cards, so nothing waits for it. The writer (dw_thread) only runs when nothing is loading.
-#define DW_MAX 64
-typedef struct { char *key; u8 *data; size_t len; } DwItem;
-static DwItem dwq[DW_MAX];
-static int dw_n;
-static LightLock dw_lk = 1;
-static size_t dw_bytes;
 
 static int fetch(NetConn *c, const char *url, const char *post, Buf *b, volatile int *gen, int want, char *err, size_t errlen,
                  volatile u32 *now, volatile u32 *total, int cache_age)
@@ -1117,27 +1123,6 @@ static volatile bool g_browsing = true;   // prefetching only while on the Brows
 static NetConn *lconn[NLOAD];
 static volatile u64 g_load_busy_at;   // last time a loader did something you're waiting for
 
-static void dw_thread(void *arg)
-{
-	(void)arg;
-	while (!quitting) {
-		bg_pause_wait();
-		svcSleepThread(250 * 1000000LL);
-		// only after 2 s with nothing loading, and never during a theme install
-		if ((osGetTime() < g_load_busy_at + 2000 || theme_install_busy()) && tlog_len < sizeof tlog_buf * 3 / 4) continue;
-		tlog_flush();
-		if (osGetTime() < g_load_busy_at + 2000 || theme_install_busy()) continue;
-		DwItem it = { 0 };
-		LightLock_Lock(&dw_lk);
-		if (dw_n) { it = dwq[0]; memmove(dwq, dwq + 1, sizeof dwq[0] * (dw_n - 1)); dw_n--; dw_bytes -= it.len; }
-		LightLock_Unlock(&dw_lk);
-		if (!it.key) continue;
-		u64 t0 = osGetTime();
-		disk_cache_put(it.key, it.data, it.len);
-		if (osGetTime() - t0 > 500) tlog("cache write %llu ms (in the background)", osGetTime() - t0);
-		free(it.key); free(it.data);
-	}
-}
 static void worker2(void *arg)
 {
 	NetConn *c = lconn[(int)arg];
@@ -1384,6 +1369,8 @@ static void worker(void *arg)
 		}
 		if (do_meta(conn, &b, err, sizeof err)) continue;
 		LightLock_Unlock(&L);
+		// idle: write the timing log out (only after 2 s with nothing loading)
+		if (tlog_len && (osGetTime() > g_load_busy_at + 2000 || tlog_len > sizeof tlog_buf * 3 / 4) && !theme_install_busy()) tlog_flush();
 		LightEvent_WaitTimeout(&wake, 250 * 1000 * 1000LL);
 	}
 	free(b.data);
@@ -3960,7 +3947,7 @@ static int sc_n;
 static char (*sc_known)[256];   // history paths when the scan started (skips reading their SMDH)
 static int sc_known_n;
 static volatile int sc_state;   // 0 idle, 1 scanning, 2 finished (main merges), 3 merged
-static Thread sc_th;
+static bool sc_th;   // (the scan runs on the job thread: jobs.c)
 
 static void u16_to_u8(const u8 *s16, int maxch, char *out, size_t cap)
 {
@@ -4102,7 +4089,7 @@ static void scan_thread(void *arg)
 	// 2) then the real names from each new item's info.smdh, slowly, so the SD card stays free for pictures
 	t0 = osGetTime();
 	int got = 0;
-	for (int j = 0; j < sc_n && !quitting; j++) {
+	for (int j = 0; j < sc_n && !quitting && !jobs_waiting(); j++) {
 		if (!sc_needname[j]) continue;
 		bg_pause_wait();
 		Entry *e = &sc_found[j];
@@ -4120,14 +4107,13 @@ static void scan_thread(void *arg)
 		while (sc_state == 4 && !quitting) svcSleepThread(20 * 1000000LL);
 	}
 	static bool trimmed;
-	if (!trimmed) { trimmed = true; t0 = osGetTime(); disk_cache_trim(); tlog("cache size check %d ms", (int)(osGetTime() - t0)); }
+	if (!trimmed && !jobs_waiting()) { trimmed = true; t0 = osGetTime(); disk_cache_trim(); tlog("cache size check %d ms", (int)(osGetTime() - t0)); }
 	sc_running = false;
 }
 
 static void scan_start(void)
 {
 	if (sc_running) return;
-	if (sc_th) { threadJoin(sc_th, U64_MAX); threadFree(sc_th); sc_th = NULL; }
 	if (!sc_found) sc_found = malloc(sizeof(Entry) * SCAN_MAX);
 	if (!sc_known) sc_known = malloc(256 * LIST_MAX);
 	if (!sc_needname) sc_needname = malloc(sizeof(bool) * SCAN_MAX);
@@ -4142,9 +4128,11 @@ static void scan_start(void)
 	// lower priority could leave a waiting preview stuck behind it (priority inversion)
 	bool n3ds = false;
 	APT_CheckNew3DS(&n3ds);
-	sc_th = threadCreate(scan_thread, NULL, 48 * 1024, prio + 1, n3ds ? 2 : -2, false);
-	if (!sc_th) sc_th = threadCreate(scan_thread, NULL, 48 * 1024, prio + 1, -2, false);
-	if (!sc_th) { sc_state = 0; sc_running = false; tlog("SCAN couldn't start a thread"); }
+	// (detached: the 3DS only allows an app a few threads, and a finished one that isn't
+	// detached keeps its slot)
+	(void)n3ds;
+	sc_th = jobs_run(scan_thread, NULL, 1);
+	if (!sc_th) { sc_state = 0; sc_running = false; tlog("SCAN couldn't start a thread"); log_threads("scan failed"); }
 }
 
 static bool in_sd_dirs(const char *p)
@@ -4402,7 +4390,7 @@ static void draw_bottom_list(void)
 // colour, and saved (colors.txt), so it's a one-time wait.
 static volatile bool cp_running;
 static volatile int cp_done, cp_total;
-static Thread cp_th;
+static bool cp_th;   // (runs on the job thread: jobs.c)
 static char (*cp_path)[256];
 static char (*cp_thumb)[300];
 
@@ -4410,7 +4398,7 @@ static void colour_thread(void *arg)
 {
 	(void)arg;
 	u64 t0 = osGetTime();
-	for (int i = 0; i < cp_total && !quitting; i++) {
+	for (int i = 0; i < cp_total && !quitting && !jobs_waiting(); i++) {
 		bg_pause_wait();
 		// previews you're looking at go first
 		while (osGetTime() < g_load_busy_at + 500 && !quitting) svcSleepThread(100 * 1000000LL);
@@ -4447,7 +4435,6 @@ static void colour_thread(void *arg)
 static void colour_pass_start(void)
 {
 	if (cp_running) return;
-	if (cp_th) { threadJoin(cp_th, U64_MAX); threadFree(cp_th); cp_th = NULL; }
 	if (!cp_path) cp_path = malloc(256 * LIST_MAX);
 	if (!cp_thumb) cp_thumb = malloc(300 * LIST_MAX);
 	if (!cp_path || !cp_thumb) return;
@@ -4466,8 +4453,8 @@ static void colour_pass_start(void)
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	bool n3ds = false;
 	APT_CheckNew3DS(&n3ds);
-	cp_th = threadCreate(colour_thread, NULL, 48 * 1024, prio + 1, n3ds ? 2 : -2, false);
-	if (!cp_th) cp_th = threadCreate(colour_thread, NULL, 48 * 1024, prio + 1, -2, false);
+	(void)n3ds;
+	cp_th = jobs_run(colour_thread, NULL, 1);
 	if (!cp_th) cp_running = false;
 }
 
@@ -4803,6 +4790,7 @@ int main(int argc, char **argv)
 	APT_CheckNew3DS(&n3ds);
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	jobs_init();   // first, so it always gets its thread: installs, scans, colour checks
 	Thread th = threadCreate(worker, NULL, 128 * 1024, prio + 1, 1, false);
 	if (!th) th = threadCreate(worker, NULL, 128 * 1024, prio + 1, -2, false);
 	Thread lth[NLOAD] = { 0 };
@@ -4811,9 +4799,7 @@ int main(int argc, char **argv)
 		if (n3ds) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, 2, false);
 		if (!lth[i]) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, -2, false);
 	}
-	theme_install_init();
-	Thread dwth = threadCreate(dw_thread, NULL, 32 * 1024, prio + 1, n3ds ? 2 : -2, false);
-	if (!dwth) dwth = threadCreate(dw_thread, NULL, 32 * 1024, prio + 1, -2, false);
+	log_threads("startup");
 	dl_start();
 	update_init(argc > 0 ? argv[0] : NULL);
 
@@ -5465,9 +5451,8 @@ int main(int argc, char **argv)
 
 	quitting = true;
 	wd_quit = true;
-	if (cp_th) { threadJoin(cp_th, 2000000000ULL); cp_th = NULL; }   // (stops at the next item)
-	if (dwth) { threadJoin(dwth, 3000000000ULL); dwth = NULL; }       // (finishes the file it's writing)
-	theme_install_exit();
+	for (int i = 0; i < 40 && (cp_running || sc_running); i++) svcSleepThread(50 * 1000000LL);   // (they stop at the next item)
+	jobs_exit();
 	tlog_flush();
 	pair_stop();
 	update_exit();

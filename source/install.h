@@ -27,5 +27,3 @@ void theme_install_start(const char *zip_path, const char *hex, const char *name
 void shuffle_install_start(const char *const *zip_paths, int n);
 void splash_install_start(const char *zip_path, const char *hex, const char *name);
 bool theme_install_busy(void);
-void theme_install_init(void);   // once at startup: makes the installer thread
-void theme_install_exit(void);

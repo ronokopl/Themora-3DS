@@ -2,6 +2,7 @@
 // SaveData.dat, ThemeManage.bin, BodyCache.bin, BodyCache_rd.bin, BgmCache*.bin). Independent implementation.
 #include "install.h"
 #include "cache.h"
+#include "jobs.h"
 #include <minizip/unzip.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -331,48 +332,12 @@ out:
 
 bool theme_install_busy(void) { return running; }
 
-// The installer thread is made once at startup and waits for jobs, so starting an install can
-// never fail for lack of memory later on.
-static LightEvent job_ev;
-static ThreadFunc job_fn;
-static void *job_arg;
-static volatile bool job_quit;
-static Thread job_th;
-
-static void job_loop(void *arg)
-{
-	(void)arg;
-	for (;;) {
-		LightEvent_Wait(&job_ev);
-		if (job_quit) break;
-		if (job_fn) job_fn(job_arg);
-	}
-}
-
-void theme_install_init(void)
-{
-	LightEvent_Init(&job_ev, RESET_ONESHOT);
-	s32 prio = 0x30;
-	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	job_th = threadCreate(job_loop, NULL, 32 * 1024, prio - 1, -2, false);   // above the UI: it's short
-}
-
-void theme_install_exit(void)
-{
-	if (!job_th) return;
-	job_quit = true;
-	LightEvent_Signal(&job_ev);
-	threadJoin(job_th, 5000000000ULL);
-	threadFree(job_th);
-	job_th = NULL;
-}
-
 void app_free_memory(void);   // main.c: drops the picture caches (they reload as needed)
 
 static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex, const char *name)
 {
 	if (running) return;
-	if (th) { threadJoin(th, U64_MAX); threadFree(th); th = NULL; }
+	th = NULL;   // (detached)
 	g_tinst.job = job;
 	snprintf(g_tinst.hex, sizeof g_tinst.hex, "%s", hex ? hex : "");
 	snprintf(g_tinst.name, sizeof g_tinst.name, "%s", name ? name : "");
@@ -383,19 +348,15 @@ static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex,
 	if (job != TJ_SPLASH) aptSetHomeAllowed(false);   // never let HOME Menu run while its theme files are being written
 	running = true;
 	app_free_memory();   // room for the theme's files (body + music can be ~5 MB)
-	if (job_th) {
-		job_fn = fn; job_arg = arg;
-		LightEvent_Signal(&job_ev);
-		return;
-	}
+	if (jobs_run(fn, arg, -1)) return;   // (the job thread, made at startup)
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	th = threadCreate(fn, arg, 32 * 1024, prio - 1, -2, false);   // above the UI: it's short
-	if (!th) th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
+	th = threadCreate(fn, arg, 32 * 1024, prio - 1, -2, true);   // (only if the installer thread is missing)
+	if (!th) th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, true);
 	if (!th) {
-		th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
+		th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, true);
 	}
-	if (!th) { running = false; fail("Couldn't start the installer (out of memory)"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
+	if (!th) { running = false; fail("Couldn't start the installer (too many threads)"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
 }
 
 void theme_install_start(const char *path, const char *hex, const char *name, int mode)

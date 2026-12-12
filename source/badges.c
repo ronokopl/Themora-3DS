@@ -2,6 +2,7 @@
 // Layout follows the publicly documented format used by Anemone3DS / GYTB / ABE; this is an independent
 // implementation with extra limits (100 sets, 1000 badges) and a first-run backup + restore.
 #include "badges.h"
+#include "jobs.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -494,12 +495,12 @@ bool badges_busy(void) { return running; }
 static void start(ThreadFunc fn)
 {
 	if (running) return;
-	if (th) { threadJoin(th, U64_MAX); threadFree(th); th = NULL; }
 	running = true;
 	app_free_memory();   // (main.c) drops the picture caches: plenty of room for the install
+	if (jobs_run(fn, NULL, 1)) return;   // (the job thread, made at startup)
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	th = threadCreate(fn, NULL, 64 * 1024, prio + 1, -2, false);
+	th = threadCreate(fn, NULL, 64 * 1024, prio + 1, -2, true);   // (detached: frees its slot when done)
 	if (!th) { running = false; fail("Couldn't start the installer"); }
 }
 
