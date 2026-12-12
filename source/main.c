@@ -2036,6 +2036,56 @@ static void keyboard_cookie(void)
 }
 
 // ================================================================ drawing: shared parts
+// battery: exact % from the MCU (CIA), else PTM's 0-5 level; read every few seconds
+static bool g_mcu_ok, g_ptm_ok;
+static int bat_pct = -1;
+static bool bat_chg;
+static void battery_read(void)
+{
+	static u64 last;
+	if (last && osGetTime() - last < 5000) return;
+	last = osGetTime();
+	u8 v = 0;
+	if (g_mcu_ok && R_SUCCEEDED(MCUHWC_GetBatteryLevel(&v))) bat_pct = v > 100 ? 100 : v;
+	else if (g_ptm_ok && R_SUCCEEDED(PTMU_GetBatteryLevel(&v))) bat_pct = v >= 5 ? 100 : v * 20;
+	u8 c = 0;
+	if (g_ptm_ok && R_SUCCEEDED(PTMU_GetBatteryChargeState(&c))) bat_chg = c != 0;
+}
+
+// time and battery at the top right; returns the x left of them
+static float draw_clock_battery(float rx)
+{
+	battery_read();
+	char m[16];
+	if (bat_pct >= 0) {
+		u32 col = bat_chg ? C_GREEN_L : bat_pct <= 15 ? C_RED : bat_pct <= 30 ? C_AMBER : C_TEXT;
+		// battery body + tip, filled to the level
+		float bw = 20, bh = 10, bx = rx - bw - 2, by = 7;
+		rect(bx + bw, by + 3, 2, 4, col);
+		rframe(bx, by, bw, bh, 2, 1.2f, col, C_BG);
+		float f = bat_pct / 100.0f;
+		if (f > 0) rrect(bx + 2, by + 2, (bw - 4) * f, bh - 4, 1, col);
+		if (bat_chg) text(bx + bw / 2, by - 3, 0.4f, C_BG, C2D_AlignCenter, "+");
+		snprintf(m, sizeof m, "%d%%", bat_pct);
+		rx = bx - 4;
+		float w = text_w(0.45f, m);
+		rx -= w;
+		text(rx, 5, 0.45f, col, 0, m);
+		rx -= 10;
+	}
+	time_t t = time(NULL);
+	struct tm *tm = localtime(&t);
+	if (tm) {
+		int h = tm->tm_hour % 12;
+		snprintf(m, sizeof m, "%d:%02d %s", h ? h : 12, tm->tm_min, tm->tm_hour < 12 ? "AM" : "PM");
+		float w = text_w(0.45f, m);
+		rx -= w;
+		text(rx, 5, 0.45f, C_TEXT, 0, m);
+		rx -= 10;
+	}
+	return rx;
+}
+
 static void top_header(const char *crumb)
 {
 	rect_grad_v(0, 0, 400, 24, rgba(0x000000, 0x50), rgba(0x000000, 0x00));
@@ -2055,15 +2105,7 @@ static void top_header(const char *crumb)
 	dl_unlock();
 	float rx = 394;
 	char m[48];
-	if (logged_in) {
-		snprintf(m, sizeof m, "%s", g_set.user);
-		float w = text_w(0.45f, m);
-		if (w > 70) w = 70;
-		rx -= w;
-		text_fit(rx, 6, 0.45f, C_GREEN_L, 0, 70, m);
-		icon(I_USER, rx - 8, 11, 10, C_GREEN_L);
-		rx -= 20;
-	}
+	rx = draw_clock_battery(rx);
 	if (act >= 0 || waiting) {
 		snprintf(m, sizeof m, "%d", waiting + (act >= 0));
 		float w = 58;
@@ -3386,6 +3428,13 @@ static void draw_top_menu(void)
 	char m[96];
 	snprintf(m, sizeof m, "%d favorites  -  %d downloaded", g_favs.n, g_hist.n);
 	text(200, 132, 0.46f, C_GREEN_L, C2D_AlignCenter, m);
+	draw_clock_battery(394);
+	if (logged_in && msel != MI_THEME) {
+		snprintf(m, sizeof m, "Logged in as %s", g_set.user);
+		float w = text_w(0.42f, m);
+		icon(I_USER, 200 - w / 2 - 8, 155, 10, C_DIM);
+		text(200 + 6, 148, 0.42f, C_DIM, C2D_AlignCenter, m);
+	}
 	if (msel == MI_THEME) {
 		// palette strip
 		for (int t = 0; t < UI_THEME_COUNT; t++) {
@@ -4833,6 +4882,8 @@ int main(int argc, char **argv)
 	g_thr_at_start = thread_count(NULL);
 	gfxInitDefault();
 	romfsInit();
+	g_mcu_ok = R_SUCCEEDED(mcuHwcInit());
+	g_ptm_ok = R_SUCCEEDED(ptmuInit());
 	osSetSpeedupEnable(true);
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2);
 	C2D_Init(16384);
@@ -5584,6 +5635,8 @@ int main(int argc, char **argv)
 	ui_exit();
 	C2D_Fini();
 	C3D_Fini();
+	if (g_mcu_ok) mcuHwcExit();
+	if (g_ptm_ok) ptmuExit();
 	romfsExit();
 	gfxExit();
 	if (theme_pending) {
