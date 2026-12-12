@@ -285,6 +285,27 @@ static int fetch_local(const char *url, Buf *b, char *err, size_t errlen)
 	return 200;
 }
 
+// ---- pictures to keep on the SD card, written later: creating a file can take seconds on some
+// cards, so nothing waits for it. The writer (dw_thread) only runs when nothing is loading.
+#define DW_MAX 64
+typedef struct { char *key; u8 *data; size_t len; } DwItem;
+static DwItem dwq[DW_MAX];
+static int dw_n;
+static LightLock dw_lk = 1;
+
+static void dw_add(const char *key, const u8 *data, size_t len)
+{
+	if (len > 512 * 1024) return;
+	u8 *d = malloc(len);
+	char *k = strdup(key);
+	if (!d || !k) { free(d); free(k); return; }
+	memcpy(d, data, len);
+	LightLock_Lock(&dw_lk);
+	if (dw_n < DW_MAX) { dwq[dw_n++] = (DwItem){ k, d, len }; d = NULL; k = NULL; }
+	LightLock_Unlock(&dw_lk);
+	free(d); free(k);   // (queue full: this one just isn't kept)
+}
+
 static int fetch(NetConn *c, const char *url, const char *post, Buf *b, volatile int *gen, int want, char *err, size_t errlen,
                  volatile u32 *now, volatile u32 *total, int cache_age)
 {
@@ -316,7 +337,7 @@ static int fetch(NetConn *c, const char *url, const char *post, Buf *b, volatile
 		tlog("net   %4llu ms (wait %llu) %6u B code %d %s", osGetTime() - t1, t1 - t0, (unsigned)b->len, code, post ? "(api)" : tail(url));
 	if (code == 200 && cache_age >= 0 && b->len) {
 		cache_put(key, b->data, b->len);
-		if (pic) disk_cache_put(key, b->data, b->len);
+		if (pic) dw_add(key, b->data, b->len);
 	}
 	if (pic) infl_drop(url);
 	wd("fetch: done");
@@ -770,16 +791,15 @@ static void col_note(const char *path, const Pixels *p)
 	if (path[0] && p->px && col_get(path) < 0) col_set(path, col_of(p));
 }
 
-// The preview of a downloaded item from its own file (preview.png, or a splash's screens),
-// saved decoded so the next time is one quick read.
+// The preview of a downloaded item from its own file (preview.png, or a splash's screens).
+// Nothing is written to the SD card here: creating a cache file can take seconds on some cards,
+// which made a new preview take 14 s. Recent previews stay in memory instead (pvm_*).
 static bool local_preview(const char *path, Pixels *fit)
 {
 	char key[300];
 	snprintf(key, sizeof key, "pv:%s", path);
 	if (!path[0] || !strncasecmp(path, "sdmc:/Badges/", 13)) return false;
-	key[0] = 'x';
-	if (disk_cache_has(key)) return false;   // looked before: this file has no preview
-	key[0] = 'p';
+	(void)key;
 	Pixels full = { 0 };
 	bool ok = false;
 	size_t n = 0;
@@ -793,8 +813,6 @@ static bool local_preview(const char *path, Pixels *fit)
 		ok = img_fit(&full, PV_W, PV_H, fit);
 		img_free(&full);
 	}
-	if (ok) raw_put(key, fit);
-	else { key[0] = 'x'; disk_cache_put(key, (const u8 *)"x", 1); }   // "xv:<path>": has none
 	return ok;
 }
 
@@ -815,15 +833,107 @@ static bool list_preview(NetConn *c, const char *spec, Pixels *fit, Buf *bp, cha
 		ok = img_decode(d, n, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
 		free(d);
 		img_free(&full);
-		if (ok) { if (path[0]) raw_put(key, fit); col_note(path, fit); return true; }
+		if (ok) { col_note(path, fit); return true; }
 	}
 	if (local_preview(path, fit)) { col_note(path, fit); return true; }
 	if (thumb[0] && fetch(c, thumb, NULL, bp, NULL, 0, err, errlen, NULL, NULL, 0) == 200) {
 		ok = img_decode(bp->data, bp->len, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
 		img_free(&full);
-		if (ok && path[0]) { raw_put(key, fit); col_note(path, fit); }
+		if (ok && path[0]) col_note(path, fit);
 	}
 	return ok;
+}
+
+// ---- the last previews shown, kept decoded in memory: going back to one is instant
+#define PVM_N 24
+typedef struct { char key[600]; Pixels px; bool none; u32 used; } PvMem;
+static PvMem pvm[PVM_N];
+static LightLock pvm_lk = 1;
+static u32 pvm_tick;
+
+// true if key is cached; *none: it's known to have no preview. Copies the pixels into out.
+static bool pvm_get(const char *key, Pixels *out, bool *none)
+{
+	bool hit = false;
+	LightLock_Lock(&pvm_lk);
+	for (int i = 0; i < PVM_N; i++) {
+		PvMem *m = &pvm[i];
+		if (!m->used || strcmp(m->key, key)) continue;
+		m->used = ++pvm_tick;
+		*none = m->none;
+		if (!m->none) {
+			size_t n = (size_t)m->px.w * m->px.h * 4;
+			out->px = malloc(n);
+			if (out->px) { memcpy(out->px, m->px.px, n); out->w = m->px.w; out->h = m->px.h; hit = true; }
+		} else hit = true;
+		break;
+	}
+	LightLock_Unlock(&pvm_lk);
+	return hit;
+}
+
+static bool pvm_has(const char *key)
+{
+	bool r = false;
+	LightLock_Lock(&pvm_lk);
+	for (int i = 0; i < PVM_N && !r; i++) r = pvm[i].used && !strcmp(pvm[i].key, key);
+	LightLock_Unlock(&pvm_lk);
+	return r;
+}
+
+// p NULL: remember that key has no preview
+static void pvm_put(const char *key, const Pixels *p)
+{
+	Pixels c = { 0 };
+	if (p) {
+		size_t n = (size_t)p->w * p->h * 4;
+		c.px = malloc(n);
+		if (!c.px) return;
+		memcpy(c.px, p->px, n); c.w = p->w; c.h = p->h;
+	}
+	LightLock_Lock(&pvm_lk);
+	int slot = 0;
+	for (int i = 0; i < PVM_N; i++) {
+		if (pvm[i].used && !strcmp(pvm[i].key, key)) { slot = i; break; }
+		if (pvm[i].used < pvm[slot].used) slot = i;
+	}
+	PvMem *m = &pvm[slot];
+	img_free(&m->px);
+	m->px = c;
+	m->none = !p;
+	snprintf(m->key, sizeof m->key, "%s", key);
+	m->used = ++pvm_tick;
+	LightLock_Unlock(&pvm_lk);
+}
+
+// Downloaded: the items just above and below the cursor, loaded ahead (set by main, under L)
+#define LPF_N 4
+static char lpf_url[LPF_N][600];
+static int lpf_n;
+
+static bool list_preview(NetConn *c, const char *spec, Pixels *fit, Buf *bp, char *err, size_t errlen);
+
+// Called with L held. Returns true (and releases L) if it did some work.
+static bool do_lprefetch(NetConn *c, Buf *bp, char *err, size_t errlen)
+{
+	if (pv_pending) return false;
+	char u[600] = "";
+	for (int i = 0; i < lpf_n; i++) {
+		if (!lpf_url[i][0]) continue;
+		snprintf(u, sizeof u, "%s", lpf_url[i]);
+		lpf_url[i][0] = 0;
+		if (!pvm_has(u)) break;
+		u[0] = 0;
+	}
+	if (!u[0]) return false;
+	LightLock_Unlock(&L);
+	Pixels fit = { 0 };
+	u64 t0 = osGetTime();
+	bool ok = list_preview(c, u, &fit, bp, err, errlen);
+	pvm_put(u, ok ? &fit : NULL);
+	img_free(&fit);
+	tlog("PREVIEW ahead %llu ms", osGetTime() - t0);
+	return true;
 }
 
 // Called with L held. Returns true (and releases L) if it did some work.
@@ -836,14 +946,18 @@ static bool do_preview(NetConn *c, Buf *bp, char *err, size_t errlen)
 	pv_pending = false;
 	LightLock_Unlock(&L);
 	Pixels full = { 0 }, fit = { 0 };
-	bool ok = false;
+	bool ok = false, none = false;
 	u64 t0 = osGetTime();
-	if (!strncmp(u, "list:", 5)) {
+	if (pvm_get(u, &fit, &none)) {
+		ok = !none;
+	} else if (!strncmp(u, "list:", 5)) {
 		ok = list_preview(c, u, &fit, bp, err, errlen);
+		pvm_put(u, ok ? &fit : NULL);
 		tlog("PREVIEW list %llu ms", osGetTime() - t0);
 	} else if (fetch(c, u, NULL, bp, &pv_gen, g, err, errlen, NULL, NULL, 0) == 200) {
 		u64 t1 = osGetTime();
 		if (img_decode(bp->data, bp->len, 600, &full)) ok = img_fit(&full, PV_W, PV_H, &fit);
+		if (ok) pvm_put(u, &fit);
 		tlog("PREVIEW fetch %llu ms, decode %llu ms, %llu ms after asking", t1 - t0, osGetTime() - t1, osGetTime() - pv_asked);
 	}
 	img_free(&full);
@@ -988,6 +1102,26 @@ static bool do_warm(NetConn *c, Buf *bp, char *err, size_t errlen)
 static volatile bool g_browsing = true;   // prefetching only while on the Browse screen (it keeps the SD card busy)
 static NetConn *lconn[NLOAD];
 static volatile u64 g_load_busy_at;   // last time a loader did something you're waiting for
+
+static void dw_thread(void *arg)
+{
+	(void)arg;
+	while (!quitting) {
+		bg_pause_wait();
+		svcSleepThread(250 * 1000000LL);
+		// only after 2 s with nothing loading, and never during a theme install
+		if (osGetTime() < g_load_busy_at + 2000 || theme_install_busy()) continue;
+		DwItem it = { 0 };
+		LightLock_Lock(&dw_lk);
+		if (dw_n) { it = dwq[0]; memmove(dwq, dwq + 1, sizeof dwq[0] * (dw_n - 1)); dw_n--; }
+		LightLock_Unlock(&dw_lk);
+		if (!it.key) continue;
+		u64 t0 = osGetTime();
+		disk_cache_put(it.key, it.data, it.len);
+		if (osGetTime() - t0 > 500) tlog("cache write %llu ms (in the background)", osGetTime() - t0);
+		free(it.key); free(it.data);
+	}
+}
 static void worker2(void *arg)
 {
 	NetConn *c = lconn[(int)arg];
@@ -1006,6 +1140,7 @@ static void worker2(void *arg)
 		wd("loader: has L");
 		if (do_preview(c, &b, err, sizeof err)) { g_load_busy_at = osGetTime(); continue; }
 		if (do_icon()) { g_load_busy_at = osGetTime(); continue; }
+		if (do_lprefetch(c, &b, err, sizeof err)) continue;
 		if (do_warm(c, &b, err, sizeof err)) { g_load_busy_at = osGetTime(); continue; }
 		if (do_thumb(c, &b, err, sizeof err)) { g_load_busy_at = osGetTime(); continue; }
 		if (may_pf && do_prefetch(c, &b, err, sizeof err)) continue;
@@ -4648,6 +4783,8 @@ int main(int argc, char **argv)
 		if (n3ds) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, 2, false);
 		if (!lth[i]) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, -2, false);
 	}
+	Thread dwth = threadCreate(dw_thread, NULL, 32 * 1024, prio + 1, n3ds ? 2 : -2, false);
+	if (!dwth) dwth = threadCreate(dw_thread, NULL, 32 * 1024, prio + 1, -2, false);
 	dl_start();
 	update_init(argc > 0 ? argv[0] : NULL);
 
@@ -5207,6 +5344,23 @@ int main(int argc, char **argv)
 			Entry *e = lv_cur();
 			snprintf(lp_url, sizeof lp_url, "list:%s	%s", e->thumb, e->path);
 			request_preview(lp_url);
+			// load the neighbours ahead (once per cursor move): moving shows them at once
+			static int lpf_at = -1;
+			static const List *lpf_list;
+			if (lsel != lpf_at || lpf_list != cur_list) {
+				lpf_at = lsel; lpf_list = cur_list;
+				static const int off[LPF_N] = { 1, -1, 2, 3 };
+				LightLock_Lock(&L);
+				lpf_n = 0;
+				for (int k = 0; k < LPF_N; k++) {
+					int j = lsel + off[k];
+					if (j < 0 || j >= lv_n) continue;
+					const Entry *n = &cur_list->e[lv[j]];
+					snprintf(lpf_url[lpf_n++], 600, "list:%s	%s", n->thumb, n->path);
+				}
+				LightLock_Unlock(&L);
+				kick();
+			}
 		}
 		if (mode != M_BROWSE) prev_sel = -1;
 
@@ -5280,6 +5434,7 @@ int main(int argc, char **argv)
 	quitting = true;
 	wd_quit = true;
 	if (cp_th) { threadJoin(cp_th, 2000000000ULL); cp_th = NULL; }   // (stops at the next item)
+	if (dwth) { threadJoin(dwth, 3000000000ULL); dwth = NULL; }       // (finishes the file it's writing)
 	pair_stop();
 	update_exit();
 	LightLock_Lock(&L);

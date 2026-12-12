@@ -148,7 +148,12 @@ static void do_check(void)
 	json_decref(root);
 
 	if (!tag) { set_msg(UP_ERROR, "GitHub sent something unexpected"); return; }
+#ifdef TEST_BUILD
+	// a test build always goes back to the latest public release, even if it's "newer"
+	if (ver_num(tag) <= 0) {   // (never: any real release counts)
+#else
 	if (ver_num(tag) <= ver_num(cur_ver)) {
+#endif
 		char m[96];
 		snprintf(m, sizeof m, "You have the latest version (%s).", cur_ver);
 		set_msg(UP_LATEST, m);
