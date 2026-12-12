@@ -149,21 +149,37 @@ static LightLock tlog_lk;
 static u64 pv_asked;     // when the current preview was asked for
 static u64 tlog_t0;
 static bool tlog_on;   // only if sdmc:/3ds/Themora/timing_log.txt already exists (debugging), never for normal users
+// Lines collect in memory and are written in one go by tlog_flush() (writer thread, when
+// nothing is loading): writing the file per line slowed the loaders down.
+static char tlog_buf[32 * 1024];
+static size_t tlog_len;
 void tlog(const char *fmt, ...)
 {
 	if (!tlog_on) return;
+	char line[400];
+	int n = snprintf(line, sizeof line, "%7.2f ", (osGetTime() - tlog_t0) / 1000.0);
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line + n, sizeof line - n - 1, fmt, ap);
+	va_end(ap);
+	n = strlen(line);
+	line[n++] = 10;
 	LightLock_Lock(&tlog_lk);
-	FILE *f = fopen(APP_DIR "/timing_log.txt", "a");
-	if (f) {
-		fprintf(f, "%7.2f ", (osGetTime() - tlog_t0) / 1000.0);
-		va_list ap;
-		va_start(ap, fmt);
-		vfprintf(f, fmt, ap);
-		va_end(ap);
-		fputc(10, f);
-		fclose(f);
-	}
+	if (tlog_len + n <= sizeof tlog_buf) { memcpy(tlog_buf + tlog_len, line, n); tlog_len += n; }
 	LightLock_Unlock(&tlog_lk);
+}
+
+static void tlog_flush(void)
+{
+	if (!tlog_on || !tlog_len) return;
+	static char out[sizeof tlog_buf];
+	LightLock_Lock(&tlog_lk);
+	size_t n = tlog_len;
+	memcpy(out, tlog_buf, n);
+	tlog_len = 0;
+	LightLock_Unlock(&tlog_lk);
+	FILE *f = fopen(APP_DIR "/timing_log.txt", "a");
+	if (f) { fwrite(out, 1, n, f); fclose(f); }
 }
 // ---- freeze watchdog: every thread notes what it is doing; if the screen stops updating for
 // 3 s, a watchdog thread writes all of it to the timing log.
@@ -294,19 +310,6 @@ static int dw_n;
 static LightLock dw_lk = 1;
 static size_t dw_bytes;
 
-static void dw_add(const char *key, const u8 *data, size_t len)
-{
-	if (len > 512 * 1024 || dw_bytes + len > 2u << 20) return;   // (at most 2 MB waiting)
-	u8 *d = malloc(len);
-	char *k = strdup(key);
-	if (!d || !k) { free(d); free(k); return; }
-	memcpy(d, data, len);
-	LightLock_Lock(&dw_lk);
-	if (dw_n < DW_MAX) { dwq[dw_n++] = (DwItem){ k, d, len }; dw_bytes += len; d = NULL; k = NULL; }
-	LightLock_Unlock(&dw_lk);
-	free(d); free(k);   // (queue full: this one just isn't kept)
-}
-
 static int fetch(NetConn *c, const char *url, const char *post, Buf *b, volatile int *gen, int want, char *err, size_t errlen,
                  volatile u32 *now, volatile u32 *total, int cache_age)
 {
@@ -338,7 +341,8 @@ static int fetch(NetConn *c, const char *url, const char *post, Buf *b, volatile
 		tlog("net   %4llu ms (wait %llu) %6u B code %d %s", osGetTime() - t1, t1 - t0, (unsigned)b->len, code, post ? "(api)" : tail(url));
 	if (code == 200 && cache_age >= 0 && b->len) {
 		cache_put(key, b->data, b->len);
-		if (pic) dw_add(key, b->data, b->len);
+		// (no new file on the SD card: making one takes seconds on some cards and held up
+		// loading; downloading again is about as quick as reading it back)
 	}
 	if (pic) infl_drop(url);
 	wd("fetch: done");
@@ -907,6 +911,15 @@ static void pvm_put(const char *key, const Pixels *p)
 	LightLock_Unlock(&pvm_lk);
 }
 
+// Before an install: drop the picture caches so the install has plenty of memory
+void app_free_memory(void)
+{
+	cache_clear();
+	LightLock_Lock(&pvm_lk);
+	for (int i = 0; i < PVM_N; i++) { img_free(&pvm[i].px); pvm[i].used = 0; pvm[i].none = false; }
+	LightLock_Unlock(&pvm_lk);
+}
+
 // Downloaded: the items just above and below the cursor, loaded ahead (set by main, under L)
 #define LPF_N 4
 static char lpf_url[LPF_N][600];
@@ -1111,6 +1124,8 @@ static void dw_thread(void *arg)
 		bg_pause_wait();
 		svcSleepThread(250 * 1000000LL);
 		// only after 2 s with nothing loading, and never during a theme install
+		if ((osGetTime() < g_load_busy_at + 2000 || theme_install_busy()) && tlog_len < sizeof tlog_buf * 3 / 4) continue;
+		tlog_flush();
 		if (osGetTime() < g_load_busy_at + 2000 || theme_install_busy()) continue;
 		DwItem it = { 0 };
 		LightLock_Lock(&dw_lk);
@@ -1132,7 +1147,7 @@ static void worker2(void *arg)
 	while (!quitting) {
 		bg_pause_wait();
 		// an install reads a big zip: the SD card is all its own until it's done
-		if (theme_install_busy()) { svcSleepThread(50 * 1000000LL); continue; }
+		if (theme_install_busy() || badges_busy()) { svcSleepThread(50 * 1000000LL); continue; }
 		wd("loader: idle");
 		// (checked before taking L: dl has its own lock)
 		bool may_pf = (int)arg == NLOAD - 1 && g_browsing && dl_pending() == 0 && !theme_install_busy();
@@ -4780,7 +4795,7 @@ int main(int argc, char **argv)
 		if (tlog_on && lst.st_size > 256 * 1024) { FILE *f = fopen(APP_DIR "/timing_log.txt", "w"); if (f) fclose(f); }
 		tlog("==== Themora " APP_VERSION " started ====");
 	}
-	cache_init(12u << 20);
+	cache_init(8u << 20);
 	disk_cache_init(APP_DIR "/imgcache");
 	tlog("startup: caches ready");
 	// (core 1 belongs to the system's Wi-Fi/SD services - leave it alone; core 2 only on New 3DS)
@@ -4796,6 +4811,7 @@ int main(int argc, char **argv)
 		if (n3ds) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, 2, false);
 		if (!lth[i]) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, -2, false);
 	}
+	theme_install_init();
 	Thread dwth = threadCreate(dw_thread, NULL, 32 * 1024, prio + 1, n3ds ? 2 : -2, false);
 	if (!dwth) dwth = threadCreate(dw_thread, NULL, 32 * 1024, prio + 1, -2, false);
 	dl_start();
@@ -5451,6 +5467,8 @@ int main(int argc, char **argv)
 	wd_quit = true;
 	if (cp_th) { threadJoin(cp_th, 2000000000ULL); cp_th = NULL; }   // (stops at the next item)
 	if (dwth) { threadJoin(dwth, 3000000000ULL); dwth = NULL; }       // (finishes the file it's writing)
+	theme_install_exit();
+	tlog_flush();
 	pair_stop();
 	update_exit();
 	LightLock_Lock(&L);

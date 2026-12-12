@@ -233,6 +233,25 @@ static void encode_icon(const Pixels *p, int ox, int oy, int size, u8 *out)
 		}
 }
 
+// Badges are written 64 at a time (3 writes per batch instead of 3 per badge: every write to
+// HOME Menu data is slow).
+#define BATCH 64
+static u8 *bt64, *bt32, *btnm;
+static int bt_first, bt_n;
+
+static bool batch_flush(Handle hd)
+{
+	if (!bt_n) return true;
+	bool ok = wr(hd, OFF_BADGENAME + bt_first * NAME_ENTRY, btnm, bt_n * NAME_ENTRY) &&
+	          wr(hd, OFF_IMG64 + bt_first * 0x2800, bt64, bt_n * 0x2800) &&
+	          wr(hd, OFF_IMG32 + bt_first * 0xA00, bt32, bt_n * 0xA00);
+	bt_n = 0;
+	return ok;
+}
+
+void tlog(const char *fmt, ...);
+void app_free_memory(void);
+
 static void install_thread(void *arg)
 {
 	(void)arg;
@@ -241,6 +260,10 @@ static void install_thread(void *arg)
 	u8 *mng = NULL, *old = NULL, *buf = NULL;
 	SetDir *sets = NULL;
 	const u32 CH = 0x10000;
+	u64 t0 = osGetTime();
+	bt_n = 0;
+	bt64 = malloc(BATCH * 0x2800); bt32 = malloc(BATCH * 0xA00); btnm = malloc(BATCH * NAME_ENTRY);
+	if (!bt64 || !bt32 || !btnm) { fail("Out of memory"); goto out; }
 
 	g_badge.stage = 1;
 	g_badge.done = g_badge.total = g_badge.sets = 0;
@@ -315,16 +338,13 @@ static void install_thread(void *arg)
 		}
 	}
 
-	// ---- clear BadgeData
-	g_badge.stage = 3;
-	snprintf(g_badge.msg, sizeof g_badge.msg, "Clearing old badge data ...");
-	memset(buf, 0, CH);
-	for (u32 o = 0; o < DATA_SIZE; o += CH)
-		if (!wr(hd, o, buf, DATA_SIZE - o < CH ? DATA_SIZE - o : CH)) { fail("Write failed while clearing"); goto out; }
+	// (no clearing of the old data: HOME Menu only shows the badges BadgeMngFile lists, and
+	// that's rewritten in full below. Clearing 16 MB took most of the install time.)
+	tlog("BADGES: %d files in %d sets found, files open: %d ms", nfiles, nsets, (int)(osGetTime() - t0));
 
 	// ---- write badges
 	g_badge.stage = 4;
-	static u8 img64[0x2800], img32[0xA00], icon[0x2000], names[NAME_ENTRY];
+	static u8 icon[0x2000], names[NAME_ENTRY];
 	int nb = 0, used_sets = 0;
 	for (int s = 0; s < nsets && nb < MAX_BADGES; s++) {
 		int n;
@@ -366,11 +386,12 @@ static void install_thread(void *arg)
 				int cols = p.w / 64, rows = p.h / 64;
 				for (int c = 0; c < cols && nb < MAX_BADGES; c++)
 					for (int r = 0; r < rows && nb < MAX_BADGES; r++) {
-						encode_badge(&p, c * 64, r * 64, img64, img32);
+						if (!bt_n) bt_first = nb;
+						encode_badge(&p, c * 64, r * 64, bt64 + bt_n * 0x2800, bt32 + bt_n * 0xA00);
+						memcpy(btnm + bt_n * NAME_ENTRY, names, NAME_ENTRY);
+						bt_n++;
 						if (!icon_done) { encode_icon(&p, c * 64, r * 64, 64, icon); icon_done = true; }
-						if (!wr(hd, OFF_BADGENAME + nb * NAME_ENTRY, names, NAME_ENTRY) ||
-						    !wr(hd, OFF_IMG64 + nb * 0x2800, img64, 0x2800) ||
-						    !wr(hd, OFF_IMG32 + nb * 0xA00, img32, 0xA00)) {
+						if (bt_n == BATCH && !batch_flush(hd)) {
 							img_free(&p); free_list(files, n);
 							fail("Write failed");
 							goto out;
@@ -409,6 +430,7 @@ static void install_thread(void *arg)
 		used_sets++;
 		g_badge.sets = used_sets;
 	}
+	if (!batch_flush(hd)) { fail("Write failed"); goto out; }
 	if (!nb) { fail("None of the PNGs were usable (badges must be 64x64, or sheets of 64x64 tiles)"); goto out; }
 	for (int s = used_sets; s < MAX_SETS; s++) {
 		u8 *se = mng + MNG_SETS + s * 0x30;
@@ -429,6 +451,7 @@ static void install_thread(void *arg)
 	u32 n = 0;
 	if (R_FAILED(FSFILE_Write(hm, &n, 0, mng, MNG_SIZE, FS_WRITE_FLUSH)) || n != MNG_SIZE) { fail("Couldn't write BadgeMngFile.dat"); goto out; }
 	g_badge.stage = 5;
+	tlog("BADGES: %d badges installed in %d ms", nb, (int)(osGetTime() - t0));
 	snprintf(g_badge.msg, sizeof g_badge.msg, "Installed %d badges in %d sets. Restart the console to see them.", nb, used_sets);
 
 out:
@@ -436,6 +459,7 @@ out:
 	if (hm) FSFILE_Close(hm);
 	if (arc) FSUSER_CloseArchive(arc);
 	free(mng); free(old); free(buf); free(sets);
+	free(bt64); free(bt32); free(btnm); bt64 = bt32 = btnm = NULL;
 	running = false;
 }
 
@@ -472,9 +496,10 @@ static void start(ThreadFunc fn)
 	if (running) return;
 	if (th) { threadJoin(th, U64_MAX); threadFree(th); th = NULL; }
 	running = true;
+	app_free_memory();   // (main.c) drops the picture caches: plenty of room for the install
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	th = threadCreate(fn, NULL, 64 * 1024, prio + 2, -2, false);
+	th = threadCreate(fn, NULL, 64 * 1024, prio + 1, -2, false);
 	if (!th) { running = false; fail("Couldn't start the installer"); }
 }
 

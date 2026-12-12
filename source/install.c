@@ -331,6 +331,44 @@ out:
 
 bool theme_install_busy(void) { return running; }
 
+// The installer thread is made once at startup and waits for jobs, so starting an install can
+// never fail for lack of memory later on.
+static LightEvent job_ev;
+static ThreadFunc job_fn;
+static void *job_arg;
+static volatile bool job_quit;
+static Thread job_th;
+
+static void job_loop(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		LightEvent_Wait(&job_ev);
+		if (job_quit) break;
+		if (job_fn) job_fn(job_arg);
+	}
+}
+
+void theme_install_init(void)
+{
+	LightEvent_Init(&job_ev, RESET_ONESHOT);
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	job_th = threadCreate(job_loop, NULL, 32 * 1024, prio - 1, -2, false);   // above the UI: it's short
+}
+
+void theme_install_exit(void)
+{
+	if (!job_th) return;
+	job_quit = true;
+	LightEvent_Signal(&job_ev);
+	threadJoin(job_th, 5000000000ULL);
+	threadFree(job_th);
+	job_th = NULL;
+}
+
+void app_free_memory(void);   // main.c: drops the picture caches (they reload as needed)
+
 static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex, const char *name)
 {
 	if (running) return;
@@ -344,13 +382,17 @@ static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex,
 	g_tinst.state = TI_BUSY;
 	if (job != TJ_SPLASH) aptSetHomeAllowed(false);   // never let HOME Menu run while its theme files are being written
 	running = true;
+	app_free_memory();   // room for the theme's files (body + music can be ~5 MB)
+	if (job_th) {
+		job_fn = fn; job_arg = arg;
+		LightEvent_Signal(&job_ev);
+		return;
+	}
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	th = threadCreate(fn, arg, 32 * 1024, prio - 1, -2, false);   // above the UI: it's short
 	if (!th) th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
 	if (!th) {
-		// (not enough free memory for the thread: free the picture caches and try once more)
-		cache_clear();
 		th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
 	}
 	if (!th) { running = false; fail("Couldn't start the installer (out of memory)"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
