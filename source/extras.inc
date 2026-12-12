@@ -1,7 +1,7 @@
 // Included by main.c (uses its screens, lists and helpers).
 // Extras: ratings, your own tags, followed creators, recently viewed, shuffle sets, duplicate
 // finder, storage view, theme roulette, theme of the day, seasonal picks, random boot splash,
-// share by QR code, achievements and bug reports.
+// share by QR code and achievements.
 #include <jansson.h>
 #include <ctype.h>
 
@@ -205,7 +205,6 @@ static const Ach ACH[] = {
 	{ "In season",         "Open the seasonal picks",                 CN_SEASON, 1 },
 	{ "Sharing is caring", "Share a theme by QR code",                CN_SHARE, 1 },
 	{ "Window shopper",    "Look at 50 themes",                       CN_VIEW, 50 },
-	{ "Bug hunter",        "Send a bug report",                       CN_BUG, 1 },
 };
 #define NACH (int)(sizeof ACH / sizeof ACH[0])
 
@@ -1243,108 +1242,6 @@ static void shuffle_set_keyboard(void)
 	sfx_play(S_DONE);
 }
 
-// ================================================================ BUG REPORTS
-// The report is saved on the SD card (bug_reports.txt) and turned into a QR code that opens a
-// new GitHub issue with it filled in (no account details or keys in the app).
-#define BUG_REPO_ISSUE "https://github.com/ronokopl/Themora-3DS/issues/new"
-static char bug_text[600];
-static char bug_url[320];
-static uint8_t bug_qr[QR_MAX * QR_MAX];
-static int bug_qr_n;
-static bool want_kb_bug;
-static Rect B_BUG_WRITE = { 20, 40, 280, 40 }, B_BUG_WEB = { 20, 196, 280, 30 };
-
-static void url_enc(const char *s, char *o, size_t cap)
-{
-	size_t n = 0;
-	for (; *s && n + 4 < cap; s++) {
-		unsigned char c = *s;
-		if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') o[n++] = c;
-		else if (c == ' ') o[n++] = '+';
-		else n += snprintf(o + n, cap - n, "%%%02X", c);
-	}
-	o[n] = 0;
-}
-
-static void bug_make_qr(void)
-{
-	bool n3ds = false;
-	APT_CheckNew3DS(&n3ds);
-	char title[64], body[600], te[200], be[900];
-	// as much of the text as fits in the QR code (the full text is in bug_reports.txt)
-	for (int keep = strlen(bug_text); keep >= 0; keep -= 8) {
-		snprintf(title, sizeof title, "Bug report v%s", APP_VERSION);
-		snprintf(body, sizeof body, "v%s %s: %.*s", APP_VERSION, n3ds ? "N3DS" : "O3DS", keep, bug_text);
-		url_enc(title, te, sizeof te);
-		url_enc(body, be, sizeof be);
-		snprintf(bug_url, sizeof bug_url, BUG_REPO_ISSUE "?title=%s&body=%s", te, be);
-		if (strlen(bug_url) < sizeof bug_url - 1 && (bug_qr_n = qr_encode(bug_url, bug_qr))) return;
-	}
-	bug_qr_n = 0;
-}
-
-static void bug_keyboard(void)
-{
-	SwkbdState kb;
-	char out[sizeof bug_text];
-	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, sizeof out - 1);
-	swkbdSetHintText(&kb, "What went wrong? What did you do just before?");
-	swkbdSetFeatures(&kb, SWKBD_MULTILINE);
-	if (swkbdInputText(&kb, out, sizeof out) != SWKBD_BUTTON_CONFIRM || !out[0]) return;
-	snprintf(bug_text, sizeof bug_text, "%s", out);
-	FILE *f = fopen(APP_DIR "/bug_reports.txt", "a");
-	if (f) {
-		time_t t = time(NULL);
-		char d[32];
-		strftime(d, sizeof d, "%Y-%m-%d %H:%M", localtime(&t));
-		fprintf(f, "==== %s  v%s\n%s\n\n", d, APP_VERSION, bug_text);
-		fclose(f);
-	}
-	bug_make_qr();
-	lib_count(CN_BUG);
-	sfx_play(S_DONE);
-}
-
-static void open_bug(void) { mode = M_BUG; sfx_play(S_OPEN); }
-
-static void draw_top_bug(void)
-{
-	background(400, 240);
-	top_header("Report a bug");
-	if (!bug_text[0]) {
-		text_wrap(20, 50, 0.52f, C_TEXT, 360, 3, "Found something broken? Write what happened and what you did just before.");
-		text_wrap(20, 100, 0.46f, C_DIM, 360, 5, "It's saved on your SD card (3ds/Themora/bug_reports.txt). You also get a QR code: scan it with your phone to send it as a GitHub issue, so it can get fixed.");
-	} else {
-		text(20, 40, 0.5f, C_GREEN_L, 0, "Saved! Scan the QR code to send it:");
-		text_wrap(20, 62, 0.44f, C_TEXT, 360, 8, bug_text);
-		if (!bug_qr_n) text(20, 190, 0.44f, C_AMBER, 0, "Too long for a QR code - it's saved in bug_reports.txt");
-	}
-	rect(0, 214, 400, 26, rgba(P_BG, 0xe0));
-	text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, G_A " write a report   " G_B " back");
-	draw_toast(190);
-}
-
-static void draw_bottom_bug(void)
-{
-	background(320, 240);
-	button(B_X_BACK, I_BACK, "Back", 0);
-	text(76, 5, 0.54f, C_TEXT, 0, "Report a bug");
-	if (bug_text[0] && bug_qr_n) {
-		float s = 150.0f / (bug_qr_n + 8);
-		draw_qr(bug_qr, bug_qr_n, 160 - (bug_qr_n + 8) * s / 2, 34, s);
-		button(B_BUG_WEB, I_PLAY, G_A " Write another", 0);
-	} else {
-		button(B_BUG_WRITE, I_INFO, G_A " Write a report", 1);
-	}
-}
-
-static void bug_input(u32 down, touchPosition tp)
-{
-	bool t = down & KEY_TOUCH;
-	if ((down & KEY_B) || (t && hit(B_X_BACK, tp))) { mode = M_MENU; sfx_play(S_BACK); return; }
-	if ((down & KEY_A) || (t && (hit(B_BUG_WRITE, tp) || hit(B_BUG_WEB, tp)))) want_kb_bug = true;
-}
-
 // ================================================================ main-loop hooks
 static void extras_tick(void)
 {
@@ -1352,6 +1249,5 @@ static void extras_tick(void)
 	random_splash_tick();
 	roulette_tick();
 	if (want_kb_set) { want_kb_set = false; shuffle_set_keyboard(); }
-	if (want_kb_bug) { want_kb_bug = false; bug_keyboard(); }
 	if (want_kb_ctag) { want_kb_ctag = false; ctag_keyboard(); }
 }

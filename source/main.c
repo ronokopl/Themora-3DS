@@ -1400,7 +1400,7 @@ static void worker(void *arg)
 }
 
 // ================================================================ app state
-enum { M_BROWSE, M_DETAIL, M_FULL, M_FILTER, M_QUEUE, M_MENU, M_LIST, M_ACCOUNT, M_SFX, M_BADGES, M_ABOUT, M_UPDATE, M_PICK, M_LFILT, M_EXTRAS, M_XLIST, M_ROUL, M_BUG };
+enum { M_BROWSE, M_DETAIL, M_FULL, M_FILTER, M_QUEUE, M_MENU, M_LIST, M_ACCOUNT, M_SFX, M_BADGES, M_ABOUT, M_UPDATE, M_PICK, M_LFILT, M_EXTRAS, M_XLIST, M_ROUL };
 static int mode = M_BROWSE, detail_from = M_BROWSE, menu_from = M_BROWSE;
 static bool logged_in;
 static bool autotest;
@@ -3366,7 +3366,7 @@ static void draw_bottom_queue(void)
 }
 
 // ================================================================ MENU
-enum { MI_FAVS, MI_HIST, MI_QUEUE, MI_ACCOUNT, MI_THEME, MI_LIGHT, MI_SOUND, MI_SFX, MI_BGM, MI_BADGES, MI_EXTRAS, MI_BUG, MI_PATREON, MI_ABOUT, MI_EXIT, MI_COUNT };
+enum { MI_FAVS, MI_HIST, MI_QUEUE, MI_ACCOUNT, MI_THEME, MI_LIGHT, MI_SOUND, MI_SFX, MI_BGM, MI_BADGES, MI_EXTRAS, MI_PATREON, MI_ABOUT, MI_EXIT, MI_COUNT };
 static Rect B_M_UPD = { 192, 2, 126, 24 };
 static int msel, mscroll;
 static void open_update(void);
@@ -3422,7 +3422,7 @@ static void draw_bottom_menu(void)
 			button(B_M_UPD, I_DOWNLOAD, lab, 1);
 		}
 	}
-	static const int ic[MI_COUNT] = { I_HEART, I_CHECK, I_DOWNLOAD, I_USER, I_STAR, I_STAR, I_SOUND, I_SOUND, I_MUSIC, I_BADGE, I_STAR, I_INFO, I_HEART, I_INFO, I_EXIT };
+	static const int ic[MI_COUNT] = { I_HEART, I_CHECK, I_DOWNLOAD, I_USER, I_STAR, I_STAR, I_SOUND, I_SOUND, I_MUSIC, I_BADGE, I_STAR, I_HEART, I_INFO, I_EXIT };
 	if (msel < mscroll) mscroll = msel;
 	if (msel >= mscroll + MN_VIS) mscroll = msel - MN_VIS + 1;
 	for (int i = mscroll; i < MI_COUNT && i < mscroll + MN_VIS; i++) {
@@ -3443,7 +3443,6 @@ static void draw_bottom_menu(void)
 		case MI_BGM: snprintf(lab, sizeof lab, "Auto-play BGM in details"); snprintf(val, sizeof val, "%s", g_set.autoplay_bgm ? "On" : "Off"); break;
 		case MI_BADGES: snprintf(lab, sizeof lab, "Install badges to HOME Menu"); snprintf(val, sizeof val, "Experimental"); break;
 		case MI_EXTRAS: snprintf(lab, sizeof lab, "Extras"); snprintf(val, sizeof val, "Daily, roulette, sets..."); break;
-		case MI_BUG: snprintf(lab, sizeof lab, "Report a bug"); break;
 		case MI_PATREON: snprintf(lab, sizeof lab, "Support me on Patreon"); snprintf(val, sizeof val, "Thank you!"); break;
 		case MI_ABOUT: snprintf(lab, sizeof lab, "About & GitHub"); snprintf(val, sizeof val, "v" APP_VERSION); break;
 		default: snprintf(lab, sizeof lab, theme_pending ? "Exit & apply theme" : "Exit"); break;
@@ -3469,7 +3468,6 @@ static void set_theme(int t)
 static void open_badges(void);
 static void open_about(void);
 static void open_extras(void);
-static void open_bug(void);
 
 static void menu_activate(int i, bool *quit)
 {
@@ -3499,7 +3497,6 @@ static void menu_activate(int i, bool *quit)
 	case MI_BGM: g_set.autoplay_bgm = !g_set.autoplay_bgm; sfx_play(S_TOGGLE); settings_save(); break;
 	case MI_BADGES: open_badges(); break;
 	case MI_EXTRAS: open_extras(); break;
-	case MI_BUG: open_bug(); break;
 	case MI_PATREON: open_about_link(1); break;
 	case MI_ABOUT: open_about(); break;
 	default: *quit = true; break;
@@ -5319,7 +5316,6 @@ int main(int argc, char **argv)
 		case M_UPDATE: if (update_input(down, tp)) quit = true; break;
 		case M_EXTRAS: case M_XLIST: extras_input(down, rep, tp); break;
 		case M_ROUL: roulette_input(down, tp); break;
-		case M_BUG: bug_input(down, tp); break;
 		case M_ABOUT:
 			if ((down & KEY_B) || ((down & KEY_TOUCH) && hit(B_AB_BACK, tp))) { mode = M_MENU; sfx_play(S_BACK); }
 			else if ((down & KEY_A) || ((down & KEY_TOUCH) && hit(B_AB_WEB, tp))) {
@@ -5521,7 +5517,6 @@ int main(int argc, char **argv)
 		case M_UPDATE: draw_top_update(); break;
 		case M_EXTRAS: case M_XLIST: draw_top_extras(); break;
 		case M_ROUL: draw_top_roulette(); break;
-		case M_BUG: draw_top_bug(); break;
 		default: draw_top_browse(); break;
 		}
 		C2D_SceneBegin(bot);
@@ -5541,7 +5536,6 @@ int main(int argc, char **argv)
 		case M_UPDATE: draw_bottom_update(); break;
 		case M_EXTRAS: case M_XLIST: draw_bottom_extras(); break;
 		case M_ROUL: draw_bottom_roulette(); break;
-		case M_BUG: draw_bottom_bug(); break;
 		default: draw_bottom_browse(); break;
 		}
 		if (mode == M_DETAIL) { tags_draw(); share_draw(); }
