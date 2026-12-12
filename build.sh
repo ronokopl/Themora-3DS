@@ -38,7 +38,14 @@ ARCH="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft"
 # animated 3D banner from tools/gen_banner_3ds.py (needs Blender), else the flat banner.png
 if [ -f "$BANNER3D" ]; then BANNER_PIC="-ci $BANNER3D"; else BANNER_PIC="-i assets/banner.png"; fi
 "$BANNERTOOL" makebanner $BANNER_PIC -a assets/banner.wav -o cia/banner.bnr
+# title version = major<<10 | minor<<4 | micro, from source/version.h (this makerom ignores
+# -minor, so tools/set_cia_version.py writes it in afterwards; the 3DS refuses an update that
+# is not higher)
+VER=$(grep -o "APP_VERSION \"[0-9.]*" source/version.h | grep -o "[0-9][0-9.]*")
+IFS=. read VMAJ VMIN VMIC <<< "$VER"
+TITLE_VER=$(( (VMAJ << 10) | (VMIN << 4) | VMIC ))
 "$MAKEROM" -f cia -o $NAME.cia -elf build/$NAME.elf -rsf $RSF \
-	-icon cia/icon.smdh -banner cia/banner.bnr -exefslogo -target t -major 2 -minor 4 -micro 0
+	-icon cia/icon.smdh -banner cia/banner.bnr -exefslogo -target t -ver $TITLE_VER
+python -I tools/set_cia_version.py $NAME.cia "$VER" || exit 1
 
 echo "Built $NAME.cia and $NAME.3dsx"
