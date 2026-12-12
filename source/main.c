@@ -2438,7 +2438,7 @@ static const Rect B_D_INST0 = { 194, 34, 116, 46 };
 // opened from Downloaded and it's on the SD card: no download button, Install is the big one (A)
 static bool det_local(void)
 {
-	return detail_from == M_LIST && det.kind != K_BADGE && (det.hex[0] == '~' || list_find(&g_hist, det.kind, det.hex) >= 0);
+	return (detail_from == M_LIST || detail_from == M_ROUL) && det.kind != K_BADGE && (det.hex[0] == '~' || list_find(&g_hist, det.kind, det.hex) >= 0);
 }
 static Rect B_D_FAV = { 10, 88, 146, 38 }, B_D_BGM = { 164, 88, 146, 38 };
 static Rect B_D_FULL = { 10, 132, 146, 38 }, B_D_SFX = { 164, 132, 146, 38 };
@@ -2900,7 +2900,7 @@ static void draw_bottom_filter(void)
 // Shows every choice of a row at once as chips. Tags and extras take several at a time.
 enum { PO_CHOICE, PO_FEAT, PO_TAG_ON, PO_TAG, PO_SEARCH, PO_CLEAR, PO_ALL };
 typedef struct { int type, idx, state; char label[64]; u32 dot; float x, y, w; } PickOpt;
-#define PK_MAX 80
+#define PK_MAX 120
 #define PK_TOP 30
 #define PK_BOT 210
 #define PK_CH 24
@@ -3381,6 +3381,7 @@ static void draw_top_menu(void)
 	background(400, 240);
 	float bob = sinf(g_time * 2) * 3;
 	logo(110, 52 + bob, 2.2f);
+	text(110 + 22 * 2.2f + 5 * 2.2f + text_w(0.68f * 2.2f, "Themora"), 52 + bob + 44, 0.44f, C_GREEN_L, C2D_AlignRight, "By ronokopl");
 	text(200, 112, 0.5f, C_DIM, C2D_AlignCenter, "Theme downloader  -  themes, splashes & badge sets");
 	char m[96];
 	snprintf(m, sizeof m, "%d favorites  -  %d downloaded", g_favs.n, g_hist.n);
@@ -3510,11 +3511,14 @@ static Rect B_B_BACK = { 2, 2, 64, 24 };
 static Rect B_B_INSTALL = { 10, 120, 300, 40 }, B_B_RESTORE = { 10, 168, 300, 32 };
 static float bdg_armed = -10;
 static int bdg_from;
+static bool bdg_recount = true;
 
 static void open_badges(void)
 {
 	bdg_from = mode;
 	mode = M_BADGES;
+	badges_check_backup();
+	bdg_recount = true;
 	bdg_armed = -10;
 	if (!badges_busy() && (g_badge.stage == 5 || g_badge.stage == 6)) g_badge.stage = 0;
 	sfx_play(S_OPEN);
@@ -3566,9 +3570,12 @@ static void draw_bottom_badges(void)
 	chip(240, 6, "Experimental", rgba(0x78350f, 255), rgba(0xfde68a, 255), NULL);
 	int nsets = 0, loose = 0;
 	static int cnt_sets = -1, cnt_loose;
-	static float cnt_t = -10;
-	if (g_time - cnt_t > 2 && !badges_busy()) {
-		cnt_t = g_time; cnt_sets = 0; cnt_loose = 0;
+	static bool was_busy;
+	// counted when the screen opens and after an install (not every few seconds: slow SD cards)
+	if (badges_busy()) was_busy = true;
+	else if (was_busy) { was_busy = false; bdg_recount = true; badges_check_backup(); }
+	if (bdg_recount && !badges_busy()) {
+		bdg_recount = false; cnt_sets = 0; cnt_loose = 0;
 		DIR *d = opendir("sdmc:/Badges");
 		if (d) {
 			struct dirent *e;
@@ -3835,7 +3842,10 @@ static const char *LTAB_NAME[3] = { "Themes", "Splashes", "Badges" };
 static const char *LSORT_NAME[5] = { "Newest", "Oldest", "Name A-Z", "Creator", "Your rating" };
 static int lftag;   // Downloaded: only items with this tag of yours (0 = any)
 static int lib_rating(int k, const char *hex);
-static u16 lib_tags(int k, const char *hex);
+static u64 lib_tags(int k, const char *hex);
+static int tag_total(void);
+static int tag_bit_at(int i);
+static const char *tag_label(int bit);
 static int ltab, lsort;
 static int lfcol, lfsrc;   // Downloaded filters: colour (COLOR_LABEL index, 0 = any), 0 all / 1 got in Themora / 2 other SD files
 static const char *LSRC_NAME[3] = { "All", "Got with Themora", "Other SD files" };
@@ -3883,7 +3893,7 @@ static void lv_build(void)
 		const Entry *e = &cur_list->e[i];
 		if (fs && (e->hex[0] == '~') != (fs == 2)) continue;
 		if (fc && col_get(e->path) != fc) continue;
-		if (hist && lftag && !((lib_tags(e->kind, e->hex) >> (lftag - 1)) & 1)) continue;
+		if (hist && lftag && !((lib_tags(e->kind, e->hex) >> (lftag - 1)) & 1)) continue;   // (lftag = tag bit + 1)
 		lv[lv_n++] = i;
 	}
 	qsort(lv, lv_n, sizeof lv[0], lv_cmp);
@@ -4335,8 +4345,18 @@ static void draw_top_list(void)
 		}
 	}
 	rect(0, 214, 400, 26, rgba(P_BG, 0xe0));
+	if (hist && shuf_n >= 2) {
+		// picking a shuffle: say how to save it as a set
+		rrect(60, 190, 280, 20, 10, rgba(P_ACC_DARK, 0xf0));
+		char sm[96];
+		snprintf(sm, sizeof sm, "%d picked:  ZR save as a shuffle set   tap Shuffle %d to install", shuf_n, shuf_n);
+		text_fit(70, 192, 0.4f, C_TEXT, 0, 260, sm);
+		text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, G_R " pick/unpick  ZR save as set  " G_Y " install  " G_L " sort/filter");
+	} else if (hist && shuf_n == 1) {
+		text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, "1 picked - pick 1+ more with " G_R " for a shuffle (ZR saves it as a set)");
+	} else
 	text(200, 219, 0.42f, C_DIM, C2D_AlignCenter,
-	     hist ? G_A " details  " G_Y " install  " G_R " shuffle  " G_L " sort/filter  " G_X " delete" : G_A " details  " G_L " sort  " G_X " remove  " G_B " back");
+	     hist ? G_A " details  " G_Y " install  " G_R " shuffle/set  " G_L " sort/filter  " G_X " delete" : G_A " details  " G_L " sort  " G_X " remove  " G_B " back");
 	draw_toast(190);
 }
 
@@ -4413,9 +4433,9 @@ static void draw_bottom_list(void)
 	snprintf(m, sizeof m, "< %s (%d) >", LTAB_NAME[ltab], lv_n);
 	rrect(B_L_TAB.x, B_L_TAB.y, B_L_TAB.w, B_L_TAB.h, 8, C_CARD);
 	text_fit(B_L_TAB.x + B_L_TAB.w / 2, B_L_TAB.y + 4, 0.46f, C_TEXT, C2D_AlignCenter, B_L_TAB.w - 8, m);
-	if (hist && (lfcol || lfsrc)) snprintf(m, sizeof m, G_L " Filtered");
+	if (hist && (lfcol || lfsrc || lftag)) snprintf(m, sizeof m, G_L " Filtered");
 	else snprintf(m, sizeof m, G_L " %s", LSORT_NAME[lsort]);
-	button(B_L_SORT, I_FILTER, m, hist && (lfcol || lfsrc) ? 1 : 0);
+	button(B_L_SORT, I_FILTER, m, hist && (lfcol || lfsrc || lftag) ? 1 : 0);
 	bool any = lv_n > 0;
 	Entry *cur = lv_cur();
 	if (!hist) {
@@ -4517,8 +4537,6 @@ static void colour_pass_start(void)
 }
 
 enum { LF_HEAD = 100, LF_SORT, LF_COL, LF_SRC, LF_TAG };
-static const char *const TAG_NAME_FWD[] = { "Cute", "Dark", "Anime", "Games", "Minimal", "Nature", "Cozy", "Retro", "Pixel art", "Seasonal", "Colourful", "Music" };
-#define NTAGS_FWD 12
 #define LF_HEAD_H 20
 
 static void lf_build(void)
@@ -4539,7 +4557,7 @@ static void lf_build(void)
 		for (int i = 0; i < 3; i++) ADD(LF_SRC, i, lfsrc == i, "%s", LSRC_NAME[i]);
 		ADD(LF_HEAD, 0, 0, "Your tags");
 		ADD(LF_TAG, 0, lftag == 0, "Any");
-		for (int i = 0; i < NTAGS_FWD; i++) ADD(LF_TAG, i + 1, lftag == i + 1, "%s", TAG_NAME_FWD[i]);
+		for (int i = 0, nt = tag_total(); i < nt; i++) { int b = tag_bit_at(i); ADD(LF_TAG, b + 1, lftag == b + 1, "%s", tag_label(b)); }
 	}
 #undef ADD
 	float x = 6, y = 0;

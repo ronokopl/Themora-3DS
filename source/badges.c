@@ -95,11 +95,21 @@ static bool wr(Handle h, u32 off, const void *buf, u32 len)
 	return R_SUCCEEDED(FSFILE_Write(h, &n, off, buf, len, 0)) && n == len;
 }
 
-bool badges_have_backup(void)
+// Looked up on the SD card only when asked to (badges_check_backup): the badges screen used to
+// do it every frame, and while an install was writing to the SD card each look waited its turn,
+// which froze the screen (and HOME) for minutes.
+static volatile int s_backup = -1;
+static bool backup_on_sd(void)
 {
 	struct stat st;
 	return stat(BACKUP_DIR "/BadgeMngFile.dat", &st) == 0 && st.st_size == MNG_SIZE &&
 	       stat(BACKUP_DIR "/BadgeData.dat", &st) == 0 && st.st_size == DATA_SIZE;
+}
+void badges_check_backup(void) { if (!running) s_backup = backup_on_sd(); }
+bool badges_have_backup(void)
+{
+	if (s_backup < 0) s_backup = backup_on_sd();
+	return s_backup == 1;
 }
 
 // extdata file -> SD
@@ -328,7 +338,8 @@ static void install_thread(void *arg)
 	bool have_old = sz == MNG_SIZE && R_SUCCEEDED(FSFILE_Read(hm, &got, 0, old, MNG_SIZE)) && got == MNG_SIZE;
 
 	// ---- first run: back up the original files
-	if (!badges_have_backup() && have_old) {
+	s_backup = backup_on_sd();
+	if (!s_backup && have_old) {
 		g_badge.stage = 2;
 		snprintf(g_badge.msg, sizeof g_badge.msg, "Backing up your current badges ...");
 		mkdir(BACKUP_DIR, 0777);
@@ -337,6 +348,7 @@ static void install_thread(void *arg)
 			fail("Backup failed (is the SD card full?). Nothing was changed.");
 			goto out;
 		}
+		s_backup = backup_on_sd();
 	}
 
 	// (no clearing of the old data: HOME Menu only shows the badges BadgeMngFile lists, and
@@ -473,7 +485,7 @@ static void restore_thread(void *arg)
 	g_badge.stage = 4;
 	g_badge.done = 0; g_badge.total = 1;
 	snprintf(g_badge.msg, sizeof g_badge.msg, "Restoring your original badges ...");
-	if (!buf || !badges_have_backup()) { fail("No backup found"); goto out; }
+	if (!buf || !(s_backup = backup_on_sd())) { fail("No backup found"); goto out; }
 	if (R_FAILED(open_extdata(&arc)) || R_FAILED(open_file(arc, "/BadgeData.dat", DATA_SIZE, &hd)) ||
 	    R_FAILED(open_file(arc, "/BadgeMngFile.dat", MNG_SIZE, &hm))) { fail("Couldn't open the HOME Menu badge data"); goto out; }
 	if (!restore_file(hd, BACKUP_DIR "/BadgeData.dat", DATA_SIZE, buf, 0x10000)) { fail("Restore of BadgeData.dat failed"); goto out; }

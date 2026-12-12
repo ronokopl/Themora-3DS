@@ -14,7 +14,8 @@ typedef struct {
 } BadgeJob;
 
 extern BadgeJob g_badge;
-bool badges_have_backup(void);
+bool badges_have_backup(void);   // (remembered; badges_check_backup looks again)
+void badges_check_backup(void);
 void badges_start_install(void);   // runs in a background thread
 void badges_start_restore(void);
 bool badges_busy(void);

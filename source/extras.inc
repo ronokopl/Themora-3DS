@@ -10,7 +10,7 @@
 // is loading (lib_flush), never while you wait: making/growing files is slow on some SD cards.
 #define LIB_FILE APP_DIR "/library.txt"
 #define LIB_MAX 1500
-typedef struct { char key[16]; s8 rating; u16 tags; bool nodup; } LibItem;   // key "<kind>:<hex>"
+typedef struct { char key[16]; s8 rating; bool nodup; u64 tags; } LibItem;   // tags: bits 0-31 presets, 32-63 your own   // key "<kind>:<hex>"
 static LibItem lib_it[LIB_MAX];
 static int lib_n;
 #define FOLLOW_MAX 50
@@ -32,8 +32,23 @@ static volatile bool lib_dirty;
 static volatile u64 lib_dirty_at;
 
 static const char *const TAG_NAME[] = { "Cute", "Dark", "Anime", "Games", "Minimal", "Nature", "Cozy", "Retro",
-                                        "Pixel art", "Seasonal", "Colourful", "Music" };
+                                        "Pixel art", "Seasonal", "Colourful", "Music", "Sexy", "Sus", "Pokemon", "Zelda",
+                                        "Mario", "Kirby", "Animal Crossing", "Sonic", "Funny", "Aesthetic", "Space", "Cats",
+                                        "Horror", "Kawaii", "Vaporwave", "Fantasy", "Meme", "Sports", "Favourite", "To try" };
 #define NTAGS (int)(sizeof TAG_NAME / sizeof TAG_NAME[0])
+#define CTAG_MAX 32
+static char lib_ctag[CTAG_MAX][24];   // your own tags ("" = free slot); bit 32 + slot
+
+// every tag in order (presets, then yours): returns its bit, or -1 past the end
+static int tag_bit_at(int i)
+{
+	if (i < NTAGS) return i;
+	i -= NTAGS;
+	for (int j = 0; j < CTAG_MAX; j++) if (lib_ctag[j][0] && i-- == 0) return 32 + j;
+	return -1;
+}
+static int tag_total(void) { int n = NTAGS; for (int j = 0; j < CTAG_MAX; j++) n += lib_ctag[j][0] != 0; return n; }
+static const char *tag_label(int bit) { return bit < 32 ? (bit < NTAGS ? TAG_NAME[bit] : "?") : lib_ctag[bit - 32]; }
 
 static void lib_touch(void) { lib_dirty = true; lib_dirty_at = osGetTime(); }
 
@@ -50,7 +65,7 @@ static LibItem *lib_find(int k, const char *hex, bool make)
 }
 
 static int lib_rating(int k, const char *hex) { LibItem *it = lib_find(k, hex, false); return it ? it->rating : 0; }
-static u16 lib_tags(int k, const char *hex) { LibItem *it = lib_find(k, hex, false); return it ? it->tags : 0; }
+static u64 lib_tags(int k, const char *hex) { LibItem *it = lib_find(k, hex, false); return it ? it->tags : 0; }
 static bool lib_nodup(int k, const char *hex) { LibItem *it = lib_find(k, hex, false); return it && it->nodup; }
 
 static int lib_follow_find(const char *c)
@@ -75,13 +90,18 @@ static void lib_load(void)
 		char *v = tab + 1;
 		if (!strcmp(line, "item") && lib_n < LIB_MAX) {
 			LibItem *it = &lib_it[lib_n];
-			int r = 0, t = 0, d = 0;
+			int r = 0, d = 0;
+			unsigned long long t = 0;
 			char key[16];
-			if (sscanf(v, "%15s %d %d %d", key, &r, &t, &d) == 4) {
+			if (sscanf(v, "%15s %d %llu %d", key, &r, &t, &d) == 4) {
 				snprintf(it->key, sizeof it->key, "%s", key);
 				it->rating = r; it->tags = t; it->nodup = d;
 				lib_n++;
 			}
+		} else if (!strcmp(line, "ctag")) {
+			int slot = atoi(v);
+			char *nm = strchr(v, '\t');
+			if (nm && slot >= 0 && slot < CTAG_MAX) snprintf(lib_ctag[slot], sizeof lib_ctag[0], "%s", nm + 1);
 		} else if (!strcmp(line, "follow") && lib_nfollow < FOLLOW_MAX) {
 			snprintf(lib_follow[lib_nfollow++], 48, "%s", v);
 		} else if (!strcmp(line, "set") && lib_nsets < SETS_MAX) {
@@ -138,7 +158,8 @@ static void lib_flush(void)
 #define PUT(...) do { if (o < cap) o += snprintf(b + o, cap - o, __VA_ARGS__); } while (0)
 	for (int i = 0; i < lib_n; i++)
 		if (lib_it[i].rating || lib_it[i].tags || lib_it[i].nodup)
-			PUT("item\t%s %d %d %d\n", lib_it[i].key, lib_it[i].rating, lib_it[i].tags, lib_it[i].nodup);
+			PUT("item\t%s %d %llu %d\n", lib_it[i].key, lib_it[i].rating, (unsigned long long)lib_it[i].tags, lib_it[i].nodup);
+	for (int j = 0; j < CTAG_MAX; j++) if (lib_ctag[j][0]) PUT("ctag\t%d\t%s\n", j, lib_ctag[j]);
 	for (int i = 0; i < lib_nfollow; i++) PUT("follow\t%s\n", lib_follow[i]);
 	for (int i = 0; i < lib_nsets; i++) {
 		PUT("set\t%s\t", lib_sets[i].name);
@@ -580,7 +601,7 @@ static void draw_top_extras(void)
 		if (xl_type == XL_STORAGE && st_state != 2) what = "Counting...";
 		else if (!n) what = xl_type == XL_FOLLOW ? "Not following anyone yet. Open any theme and tap Follow."
 		                  : xl_type == XL_SETS ? "No sets yet. In Downloaded, pick themes with R, then press ZR to save them as a set."
-		                  : xl_type == XL_DUPES ? "No duplicates found." : "";
+		                  : xl_type == XL_DUPES ? "No duplicates found. (" G_Y " shows the ones you marked as not duplicates again)" : "";
 		if (what[0]) text_wrap(30, 90, 0.5f, C_DIM, 340, 4, what);
 		else if (xl_sel < n) {
 			u32 c = xl_row(xl_sel, lab, sizeof lab, val, sizeof val);
@@ -611,7 +632,7 @@ static void draw_top_extras(void)
 	const char *hint = mode == M_EXTRAS ? G_A " open   " G_B " back"
 	                 : xl_type == XL_FOLLOW ? G_A " search their themes   " G_X " unfollow   " G_B " back"
 	                 : xl_type == XL_SETS ? G_A " install this shuffle   " G_X " delete set   " G_B " back"
-	                 : xl_type == XL_DUPES ? G_A " not a duplicate   " G_X " delete   " G_B " back"
+	                 : xl_type == XL_DUPES ? G_A " not a duplicate   " G_X " delete   " G_Y " show hidden again   " G_B " back"
 	                 : G_B " back";
 	text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, hint);
 	draw_toast(190);
@@ -779,61 +800,196 @@ static void extras_input(u32 down, u32 rep, touchPosition tp)
 	}
 	bool a = (down & KEY_A) || tapped >= 0;
 	if (mode == M_EXTRAS) { if (a) extras_activate(xsel); return; }
+	if (xl_type == XL_DUPES && (down & KEY_Y)) {
+		int c = 0;
+		for (int i = 0; i < lib_n; i++) if (lib_it[i].nodup) { lib_it[i].nodup = false; c++; }
+		if (c) lib_touch();
+		dupes_build();
+		char m[96];
+		snprintf(m, sizeof m, c ? "Showing %d hidden item%s again" : "Nothing was hidden", c, c == 1 ? "" : "s");
+		toast(m, C_GREEN_L);
+		sfx_play(S_TOGGLE);
+		return;
+	}
 	xlist_action(a, down & KEY_X);
 }
 
 // ================================================================ THEME ROULETTE
-static int rl_idx[LIST_MAX], rl_n, rl_cur;
-static float rl_t0, rl_next, rl_step;
-static bool rl_spinning;
-static Rect B_RL_SPIN = { 20, 140, 136, 40 }, B_RL_OPEN = { 164, 140, 136, 40 };
+// A strip of preview cards from your downloaded themes slides past a pointer and slows down
+// onto the winner. Previews come from the same loader as the Downloaded list (pvm memory cache).
+#define RL_CARDS 8
+#define RL_DUR 4.6f
+typedef struct { int hist; GTex tex; bool none; char key[600]; } RlCard;
+static RlCard rl_card[RL_CARDS];
+static int rl_nc;
+static int rl_state;          // 0 waiting for a spin, 1 spinning, 2 landed
+static float rl_pos, rl_from, rl_to, rl_t0, rl_land_t;
+static int rl_tick_i;
+static float rl_pf_t;
+static Rect B_RL_MAIN = { 20, 150, 280, 44 }, B_RL_OPEN = { 20, 150, 136, 40 }, B_RL_AGAIN = { 164, 150, 136, 40 }, B_RL_INST = { 20, 198, 280, 30 };
 
-static void roulette_spin(void)
+static void roulette_free(void)
 {
-	if (rl_n < 2) { toast("Download at least 2 themes first", C_AMBER); sfx_play(S_ERROR); return; }
-	rl_spinning = true;
-	rl_t0 = g_time;
-	rl_next = g_time;
-	rl_step = 0.04f;
-	lib_count(CN_ROUL);
+	for (int i = 0; i < RL_CARDS; i++) gtex_free(&rl_card[i].tex);
+	rl_nc = 0;
 }
 
 static void roulette_open(void)
 {
-	rl_n = 0;
-	for (int i = 0; i < g_hist.n; i++) if (g_hist.e[i].kind == K_THEME && g_hist.e[i].path[0]) rl_idx[rl_n++] = i;
-	rl_cur = 0;
+	roulette_free();
+	int pool[LIST_MAX], n = 0;
+	for (int i = 0; i < g_hist.n; i++) if (g_hist.e[i].kind == K_THEME && g_hist.e[i].path[0]) pool[n++] = i;
+	u32 r = (u32)osGetTime() * 2654435761u;
+	for (int i = 0; i < n && rl_nc < RL_CARDS; i++) {   // (random picks without repeats)
+		r = r * 1664525u + 1013904223u;
+		int j = i + (int)((r >> 8) % (u32)(n - i));
+		int t = pool[i]; pool[i] = pool[j]; pool[j] = t;
+		RlCard *c = &rl_card[rl_nc++];
+		memset(c, 0, sizeof *c);
+		c->hist = pool[i];
+		const Entry *e = &g_hist.e[pool[i]];
+		snprintf(c->key, sizeof c->key, "list:%s\t%s", e->thumb, e->path);
+	}
+	rl_state = 0;
+	rl_pos = 0;
+	rl_pf_t = -10;
 	mode = M_ROUL;
 	sfx_play(S_OPEN);
-	roulette_spin();
 }
+
+static void roulette_spin(void)
+{
+	if (rl_nc < 2) { toast("Download at least 2 themes first", C_AMBER); sfx_play(S_ERROR); return; }
+	u32 r = (u32)osGetTime() * 2246822519u;
+	int win = (int)((r >> 9) % (u32)rl_nc);
+	int cur = ((int)floorf(rl_pos + 0.5f)) % rl_nc;
+	if (cur < 0) cur += rl_nc;
+	rl_from = rl_pos;
+	rl_to = floorf(rl_pos + 0.5f) + rl_nc * 3 + ((win - cur + rl_nc) % rl_nc);
+	rl_t0 = g_time;
+	rl_tick_i = (int)floorf(rl_pos + 0.5f);
+	rl_state = 1;
+	lib_count(CN_ROUL);
+	sfx_play(S_SELECT);
+}
+
+static int rl_winner(void) { int i = ((int)floorf(rl_pos + 0.5f)) % rl_nc; return i < 0 ? i + rl_nc : i; }
 
 static void roulette_tick(void)
 {
-	if (!rl_spinning || rl_n < 2) return;
-	if (g_time < rl_next) return;
-	int r;
-	do r = (int)((osGetTime() * 2654435761u >> 11) % rl_n); while (r == rl_cur && rl_n > 1);
-	rl_cur = r;
-	sfx_play(S_MOVE);
-	rl_step *= 1.13f;
-	rl_next = g_time + rl_step;
-	if (g_time - rl_t0 > 2.6f) { rl_spinning = false; sfx_play(S_DONE); }
+	if (mode != M_ROUL) {
+		bool peek = detail_from == M_ROUL && (mode == M_DETAIL || mode == M_FULL || mode == M_SFX);   // (opened the winner: keep the cards)
+		if (!peek && rl_nc) roulette_free();
+		return;
+	}
+	// previews: copy finished ones into textures, ask the loader for the rest (4 at a time)
+	bool missing = false;
+	for (int i = 0; i < rl_nc; i++) {
+		RlCard *c = &rl_card[i];
+		if (c->tex.ok || c->none) continue;
+		Pixels px = { 0 };
+		bool none = false;
+		if (pvm_get(c->key, &px, &none)) {
+			if (none || !gtex_load(&c->tex, &px)) c->none = true;
+			else c->tex.born = g_time;
+			img_free(&px);
+		} else missing = true;
+	}
+	if (missing && g_time - rl_pf_t > 0.4f) {
+		rl_pf_t = g_time;
+		LightLock_Lock(&L);
+		lpf_n = 0;
+		for (int i = 0; i < rl_nc && lpf_n < LPF_N; i++)
+			if (!rl_card[i].tex.ok && !rl_card[i].none && !pvm_has(rl_card[i].key)) snprintf(lpf_url[lpf_n++], 600, "%s", rl_card[i].key);
+		LightLock_Unlock(&L);
+		kick();
+	}
+	if (rl_state == 0) rl_pos += 0.004f;                 // a slow drift while waiting
+	else if (rl_state == 1) {
+		float t = (g_time - rl_t0) / RL_DUR;
+		if (t >= 1) { t = 1; rl_state = 2; rl_land_t = g_time; sfx_play(S_DONE); }
+		float e = 1 - (1 - t) * (1 - t) * (1 - t) * (1 - t);   // fast, then slowing right down
+		rl_pos = rl_from + (rl_to - rl_from) * e;
+		int ti = (int)floorf(rl_pos + 0.5f);
+		if (ti != rl_tick_i) { rl_tick_i = ti; if (rl_state == 1) sfx_play(S_MOVE); }
+	}
+}
+
+static void rl_draw_card(int ci, float cx, float cy, float sc, float alpha, bool win)
+{
+	RlCard *c = &rl_card[ci];
+	float w = 112 * sc, h = 131 * sc, x = cx - w / 2, y = cy - h / 2;
+	u8 a = (u8)(255 * alpha);
+	if (win) {
+		float pulse = 0.5f + 0.5f * sinf(g_time * 6);
+		rrect(x - 6, y - 6, w + 12, h + 12, 14, rgba(P_ACC_HI, (u8)(90 + 120 * pulse)));
+	}
+	rrect(x - 2, y - 2, w + 4, h + 4, 10, rgba(P_CARD, a));
+	if (c->tex.ok) {
+		float fa = (g_time - c->tex.born) / 0.3f;
+		gtex_draw_fit(&c->tex, x, y, w, h, (fa > 1 ? 1 : fa) * alpha);
+	} else if (!c->none) {
+		spinner(cx, cy, 10 * sc, rgba(P_ACC, a));
+	} else {
+		icon(I_STAR, cx, cy - 8, 20 * sc, C_DIM);
+	}
+	if (!c->tex.ok) text_fit(x + 6, y + h - 22 * sc, 0.4f * sc + 0.05f, C_TEXT, 0, w - 12, g_hist.e[c->hist].name);
+	if (alpha < 1) rrect(x - 2, y - 2, w + 4, h + 4, 10, rgba(P_BG, (u8)(255 * (1 - alpha) * 0.7f)));
 }
 
 static void draw_top_roulette(void)
 {
 	background(400, 240);
 	top_header("Theme roulette");
-	if (rl_n < 2) { text(200, 110, 0.55f, C_TEXT, C2D_AlignCenter, "Download at least 2 themes first"); return; }
-	const Entry *e = &g_hist.e[rl_idx[rl_cur]];
-	float sc = rl_spinning ? 0.7f : 0.8f + 0.04f * sinf(g_time * 6);
-	text(200, 60, 0.5f, C_DIM, C2D_AlignCenter, rl_spinning ? "Spinning..." : "Your theme is...");
-	text_fit(200 - 180, 96, sc, rl_spinning ? C_TEXT : C_GREEN_L, 0, 360, e->name);
-	if (e->creator[0]) text(200, 140, 0.48f, C_DIM, C2D_AlignCenter, e->creator);
+	if (rl_nc < 2) {
+		text(200, 100, 0.6f, C_TEXT, C2D_AlignCenter, "Download at least 2 themes first");
+		text(200, 126, 0.45f, C_DIM, C2D_AlignCenter, "The roulette picks from your downloaded themes.");
+		return;
+	}
+	const float CY = 112, STEP = 124;
+	float base = floorf(rl_pos);
+	float frac = rl_pos - base;
+	// cards from the far left to the far right; the closest to the middle is biggest
+	for (int k = -3; k <= 3; k++) {
+		float d = k - frac;                // distance from the middle in cards
+		float ad = fabsf(d);
+		if (ad > 2.6f) continue;
+		int ci = ((int)base + k) % rl_nc;
+		if (ci < 0) ci += rl_nc;
+		float sc = 1.12f - 0.28f * (ad > 1 ? 1 : ad);
+		float alpha = ad < 1 ? 1 : 1 - (ad - 1) * 0.45f;
+		bool win = rl_state == 2 && ad < 0.5f;
+		if (ad < 0.5f) continue;           // (the middle one is drawn last, on top)
+		rl_draw_card(ci, 200 + d * STEP, CY, sc, alpha, win);
+	}
+	{
+		float d = frac > 0.5f ? 1 - frac : -frac;
+		int ci = ((int)base + (frac > 0.5f ? 1 : 0)) % rl_nc;
+		if (ci < 0) ci += rl_nc;
+		float ad = fabsf(d);
+		rl_draw_card(ci, 200 + d * STEP, CY, 1.12f - 0.28f * ad, 1, rl_state == 2);
+	}
+	// pointer
+	float bob = rl_state == 1 ? 0 : sinf(g_time * 4) * 2;
+	for (int i = 0; i < 8; i++) rect(200 - (8 - i), 34 + i + bob, (8 - i) * 2, 1, C_AMBER);
+	for (int i = 0; i < 8; i++) rect(200 - (8 - i), 197 - i - bob, (8 - i) * 2, 1, C_AMBER);
+	// result / prompt
 	rect(0, 214, 400, 26, rgba(P_BG, 0xe0));
-	text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, G_A " open it   " G_Y " spin again   " G_B " back");
-	draw_toast(190);
+	if (rl_state == 2) {
+		const Entry *e = &g_hist.e[rl_card[rl_winner()].hist];
+		float pop = g_time - rl_land_t < 0.25f ? (g_time - rl_land_t) / 0.25f : 1;
+		text_fit(200 - 190, 200 - 12 * pop, 0.5f, C_GREEN_L, 0, 380, e->name);
+		// a few sparkles
+		for (int i = 0; i < 10; i++) {
+			float a = i * 0.628f + g_time * 1.5f, rr = 70 + 8 * sinf(g_time * 3 + i);
+			float t2 = g_time - rl_land_t;
+			if (t2 < 2.5f) circle(200 + cosf(a) * rr * (0.6f + t2 * 0.3f), CY + sinf(a) * rr * 0.8f, 2.2f, rgba(i & 1 ? P_ACC_HI : 0xfbbf24, (u8)(255 * (1 - t2 / 2.5f))));
+		}
+		text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, G_A " open it   " G_X " install   " G_Y " spin again   " G_B " back");
+	} else {
+		text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, rl_state == 1 ? "Spinning..." : G_A " spin   " G_B " back");
+	}
+	draw_toast(170);
 }
 
 static void draw_bottom_roulette(void)
@@ -841,24 +997,45 @@ static void draw_bottom_roulette(void)
 	background(320, 240);
 	button(B_X_BACK, I_BACK, "Back", 0);
 	text(76, 5, 0.54f, C_TEXT, 0, "Theme roulette");
-	// little wheel
-	for (int i = 0; i < 12; i++) {
-		float a = i * 6.2832f / 12 + (rl_spinning ? g_time * 9 : 0);
-		circle(160 + cosf(a) * 40, 80 + sinf(a) * 40, 7, i & 1 ? C_GREEN : C_CARD2);
+	if (rl_nc < 2) return;
+	char m[96];
+	if (rl_state == 2) {
+		const Entry *e = &g_hist.e[rl_card[rl_winner()].hist];
+		text(160, 40, 0.46f, C_DIM, C2D_AlignCenter, "The roulette picked:");
+		text_wrap(16, 60, 0.6f, C_GREEN_L, 288, 2, e->name);
+		if (e->creator[0]) { snprintf(m, sizeof m, "by %s", e->creator); text_fit(16, 112, 0.44f, C_DIM, 0, 288, m); }
+		button(B_RL_OPEN, I_INFO, G_A " Open", 1);
+		button(B_RL_AGAIN, I_PLAY, G_Y " Spin again", 0);
+		button(B_RL_INST, I_DOWNLOAD, theme_install_busy() ? "Installing..." : G_X " Install now", theme_install_busy() ? 3 : 0);
+	} else {
+		snprintf(m, sizeof m, "%d of your themes are on the wheel", rl_nc);
+		text(160, 52, 0.46f, C_DIM, C2D_AlignCenter, m);
+		// little spinning wheel
+		float sp = rl_state == 1 ? (1 - (g_time - rl_t0) / RL_DUR) * 14 : 0.6f;
+		static float ang;
+		ang += sp / 60;
+		for (int i = 0; i < 12; i++) {
+			float a = i * 6.2832f / 12 + ang;
+			circle(160 + cosf(a) * 34, 106 + sinf(a) * 34, 6, i & 1 ? C_GREEN : C_CARD2);
+		}
+		icon(I_STAR, 160, 106, 16, C_AMBER);
+		button(B_RL_MAIN, I_PLAY, rl_state == 1 ? "Spinning..." : G_A " Spin!", rl_state == 1 ? 3 : 1);
 	}
-	icon(I_STAR, 160, 80, 18, C_AMBER);
-	button(B_RL_SPIN, I_PLAY, G_Y " Spin again", rl_spinning ? 3 : 0);
-	button(B_RL_OPEN, I_CHECK, G_A " Open", rl_spinning || rl_n < 2 ? 3 : 1);
 }
 
 static void roulette_input(u32 down, touchPosition tp)
 {
 	bool t = down & KEY_TOUCH;
-	if ((down & KEY_B) || (t && hit(B_X_BACK, tp))) { rl_spinning = false; mode = M_EXTRAS; sfx_play(S_BACK); return; }
-	if (rl_spinning) return;
-	if ((down & KEY_Y) || (t && hit(B_RL_SPIN, tp))) roulette_spin();
-	else if (rl_n >= 2 && ((down & KEY_A) || (t && hit(B_RL_OPEN, tp)))) {
-		Entry *e = &g_hist.e[rl_idx[rl_cur]];
+	if ((down & KEY_B) || (t && hit(B_X_BACK, tp))) { rl_state = 0; mode = M_EXTRAS; sfx_play(S_BACK); return; }
+	if (rl_nc < 2 || rl_state == 1) return;
+	if (rl_state == 0) {
+		if ((down & KEY_A) || (t && hit(B_RL_MAIN, tp))) roulette_spin();
+		return;
+	}
+	Entry *e = &g_hist.e[rl_card[rl_winner()].hist];
+	if ((down & KEY_Y) || (t && hit(B_RL_AGAIN, tp))) roulette_spin();
+	else if ((down & KEY_X) || (t && hit(B_RL_INST, tp))) list_install(e);
+	else if ((down & KEY_A) || (t && hit(B_RL_OPEN, tp))) {
 		if (is_sd_only(e)) open_local_detail(e, M_ROUL);
 		else open_detail_id(e->kind, e->hex, e->name, M_ROUL);
 	}
@@ -874,9 +1051,9 @@ static void detail_row_draw(void)
 {
 	bool local = det_local();
 	if (local) {
-		u16 tg = lib_tags(det.kind, det.hex);
+		u64 tg = lib_tags(det.kind, det.hex);
 		int nt = 0;
-		for (int i = 0; i < NTAGS; i++) nt += (tg >> i) & 1;
+		for (int i = 0; i < 64; i++) nt += (tg >> i) & 1;
 		char m[32];
 		snprintf(m, sizeof m, nt ? "Tags (%d)" : "Tags", nt);
 		button(B_DX1, I_LIST, m, nt ? 2 : 0);
@@ -891,33 +1068,133 @@ static void detail_row_draw(void)
 	button(B_DX3, I_SEARCH, "More like", 0);
 }
 
+// tag picker (bottom screen over the details page): presets, your own tags, "+ New tag"
+#define TG_COLS 3
+#define TG_TOP 32
+#define TG_STEP 34
+#define TG_ROWS 5
+static int tg_sel, tg_scroll;
+static float tg_del_t = -10;
+static int tg_del_i = -1;
+static bool want_kb_ctag;
+static int tg_ty0, tg_scroll0;
+static bool tg_drag, tg_moved;
+
+static void tag_cell(int i, float *x, float *y) { *x = 8 + (i % TG_COLS) * 102; *y = TG_TOP + (i / TG_COLS - tg_scroll) * TG_STEP; }
+
 static void tags_draw(void)
 {
 	if (!xtag_on) return;
 	background(320, 240);
 	text(10, 5, 0.56f, C_TEXT, 0, "Your tags");
 	button(B_XT_DONE, I_CHECK, "Done", 1);
-	u16 tg = lib_tags(det.kind, det.hex);
-	for (int i = 0; i < NTAGS; i++) {
-		float x = 8 + (i % 3) * 102, y = 36 + (i / 3) * 40;
-		bool on = (tg >> i) & 1;
-		rrect(x, y, 96, 32, 12, on ? C_GREEN_D : C_CARD2);
-		text_fit(x + 48 - text_w(0.5f, TAG_NAME[i]) / 2, y + 7, 0.5f, on ? C_ON_ACC : C_TEXT, 0, 90, TAG_NAME[i]);
+	u64 tg = lib_tags(det.kind, det.hex);
+	int n = tag_total() + 1;
+	int rows = (n + TG_COLS - 1) / TG_COLS;
+	for (int i = 0; i < n; i++) {
+		float x, y;
+		tag_cell(i, &x, &y);
+		if (y < TG_TOP - 1 || y > TG_TOP + (TG_ROWS - 1) * TG_STEP + 1) continue;
+		bool add = i == n - 1, s = i == tg_sel;
+		int bit = add ? -1 : tag_bit_at(i);
+		bool on = bit >= 0 && ((tg >> bit) & 1);
+		rrect(x, y, 96, 30, 12, add ? C_CARD : on ? C_GREEN_D : C_CARD2);
+		if (s) rframe(x, y, 96, 30, 12, 1.5f, C_GREEN_L, rgba(P_GLOW, 255));
+		const char *lab = add ? "+ New tag" : tag_label(bit);
+		float w = text_w(0.46f, lab);
+		if (w > 88) w = 88;
+		text_fit(x + 48 - w / 2, y + 6, 0.46f, add ? C_GREEN_L : on ? C_ON_ACC : bit >= 32 ? C_AMBER : C_TEXT, 0, 88, lab);
 	}
-	text(160, 204, 0.4f, C_DIM, C2D_AlignCenter, "Tap tags to add or remove them. Filter by them with L in Downloaded.");
+	if (rows > TG_ROWS) {
+		float th = TG_ROWS * TG_STEP * TG_ROWS / (float)rows, ty = TG_TOP + (TG_ROWS * TG_STEP - th) * tg_scroll / (float)(rows - TG_ROWS);
+		rrect(313, ty, 4, th, 2, C_DIM2);
+	}
+	rect(0, 204, 320, 36, rgba(P_BG, 0xe0));
+	bool own = tg_sel < n - 1 && tag_bit_at(tg_sel) >= 32;
+	text(160, 207, 0.4f, C_DIM, C2D_AlignCenter, own ? G_A " on/off   " G_X " delete this tag   " G_B " done" : G_A " on/off   " G_DPAD " move   " G_B " done");
+	text(160, 222, 0.38f, C_DIM2, C2D_AlignCenter, "Yellow = your own tags. Filter by any tag with L in Downloaded.");
+}
+
+static void tags_keep_visible(void)
+{
+	int row = tg_sel / TG_COLS;
+	if (row < tg_scroll) tg_scroll = row;
+	if (row >= tg_scroll + TG_ROWS) tg_scroll = row - TG_ROWS + 1;
+}
+
+static void tag_activate(int i)
+{
+	int n = tag_total() + 1;
+	if (i == n - 1) { want_kb_ctag = true; return; }
+	int bit = tag_bit_at(i);
+	if (bit < 0) return;
+	LibItem *it = lib_find(det.kind, det.hex, true);
+	if (it) { it->tags ^= 1ull << bit; lib_touch(); lv_dirty = true; }
+	sfx_play(S_TOGGLE);
+}
+
+static void ctag_keyboard(void)
+{
+	int slot = -1;
+	for (int j = 0; j < CTAG_MAX; j++) if (!lib_ctag[j][0]) { slot = j; break; }
+	if (slot < 0) { toast("You have 32 tags of your own already - delete one first", C_AMBER); return; }
+	SwkbdState kb;
+	char out[24];
+	swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, sizeof out - 1);
+	swkbdSetHintText(&kb, "New tag (like a folder name)");
+	if (swkbdInputText(&kb, out, sizeof out) != SWKBD_BUTTON_CONFIRM || !out[0]) return;
+	for (char *c = out; *c; c++) if (*c == '\t' || *c == '\n') *c = ' ';
+	snprintf(lib_ctag[slot], sizeof lib_ctag[0], "%s", out);
+	LibItem *it = lib_find(det.kind, det.hex, true);   // (and put it on this theme)
+	if (it) it->tags |= 1ull << (32 + slot);
+	lib_touch();
+	lv_dirty = true;
+	sfx_play(S_DONE);
 }
 
 static bool tags_input(u32 down, touchPosition tp)
 {
 	if (!xtag_on) return false;
-	if ((down & (KEY_B | KEY_A)) || ((down & KEY_TOUCH) && hit(B_XT_DONE, tp))) { xtag_on = false; sfx_play(S_BACK); return true; }
-	if (down & KEY_TOUCH) {
-		for (int i = 0; i < NTAGS; i++) {
-			float x = 8 + (i % 3) * 102, y = 36 + (i / 3) * 40;
-			if (tp.px >= x && tp.px < x + 96 && tp.py >= y && tp.py < y + 32) {
-				LibItem *it = lib_find(det.kind, det.hex, true);
-				if (it) { it->tags ^= 1u << i; lib_touch(); lv_dirty = true; }
-				sfx_play(S_TOGGLE);
+	int n = tag_total() + 1;
+	u32 rep = hidKeysDownRepeat(), held = hidKeysHeld();
+	if ((down & KEY_B) || ((down & KEY_TOUCH) && hit(B_XT_DONE, tp))) { xtag_on = false; sfx_play(S_BACK); return true; }
+	int old = tg_sel;
+	if ((rep & KEY_RIGHT) && tg_sel + 1 < n) tg_sel++;
+	if ((rep & KEY_LEFT) && tg_sel > 0) tg_sel--;
+	if ((rep & KEY_DOWN) && tg_sel + TG_COLS < n) tg_sel += TG_COLS;
+	if ((rep & KEY_UP) && tg_sel >= TG_COLS) tg_sel -= TG_COLS;
+	if (tg_sel >= n) tg_sel = n - 1;
+	if (tg_sel != old) { sfx_play(S_MOVE); tags_keep_visible(); }
+	if (down & KEY_A) tag_activate(tg_sel);
+	if ((down & KEY_X) && tg_sel < n - 1) {
+		int bit = tag_bit_at(tg_sel);
+		if (bit >= 32) {
+			if (tg_del_i != tg_sel || g_time - tg_del_t > 3) { tg_del_i = tg_sel; tg_del_t = g_time; toast("Press " G_X " again to delete this tag from everything", C_AMBER); }
+			else {
+				for (int i = 0; i < lib_n; i++) lib_it[i].tags &= ~(1ull << bit);
+				lib_ctag[bit - 32][0] = 0;
+				tg_del_i = -1;
+				lib_touch(); lv_dirty = true;
+				toast("Tag deleted", C_DIM);
+				sfx_play(S_BACK);
+			}
+		}
+	}
+	// touch: drag scrolls, a tap toggles
+	int rows = (n + TG_COLS - 1) / TG_COLS, maxs = rows > TG_ROWS ? rows - TG_ROWS : 0;
+	if ((down & KEY_TOUCH) && tp.py >= TG_TOP && tp.py < 204) { tg_drag = true; tg_moved = false; tg_ty0 = tp.py; tg_scroll0 = tg_scroll; }
+	else if (tg_drag && (held & KEY_TOUCH)) {
+		int dy = tp.py - tg_ty0;
+		if (abs(dy) > 8) tg_moved = true;
+		if (tg_moved) { tg_scroll = tg_scroll0 - dy / TG_STEP; if (tg_scroll < 0) tg_scroll = 0; if (tg_scroll > maxs) tg_scroll = maxs; }
+	} else if (tg_drag) {
+		tg_drag = false;
+		if (!tg_moved) {
+			for (int i = 0; i < n; i++) {
+				float x, y;
+				tag_cell(i, &x, &y);
+				if (y < TG_TOP - 1 || y > TG_TOP + (TG_ROWS - 1) * TG_STEP + 1) continue;
+				if (tg_ty0 >= y && tg_ty0 < y + 30 && tp.px >= x && tp.px < x + 96) { tg_sel = i; tag_activate(i); break; }
 			}
 		}
 	}
@@ -930,7 +1207,7 @@ static bool detail_row_input(u32 down, touchPosition tp)
 	if (!(down & KEY_TOUCH)) return false;
 	bool local = det_local();
 	if (hit(B_DX1, tp)) {
-		if (local) { xtag_on = true; sfx_play(S_OPEN); }
+		if (local) { xtag_on = true; tg_sel = 0; tg_scroll = 0; sfx_play(S_OPEN); }
 		else follow_toggle(det.creator);
 		return true;
 	}
@@ -1076,4 +1353,5 @@ static void extras_tick(void)
 	roulette_tick();
 	if (want_kb_set) { want_kb_set = false; shuffle_set_keyboard(); }
 	if (want_kb_bug) { want_kb_bug = false; bug_keyboard(); }
+	if (want_kb_ctag) { want_kb_ctag = false; ctag_keyboard(); }
 }
