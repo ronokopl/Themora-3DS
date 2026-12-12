@@ -2015,6 +2015,7 @@ static void keyboard_search(void)
 	swkbdSetInitialText(&kb, filt[kind].query);
 	if (swkbdInputText(&kb, out, sizeof out) == SWKBD_BUTTON_CONFIRM) {
 		snprintf(filt[kind].query, sizeof filt[kind].query, "%s", out);
+		filt[kind].creator_uuid[0] = filt[kind].creator_name[0] = 0;
 		if (out[0] && filt[kind].sort == SORT_TRENDING) filt[kind].sort = SORT_RELEVANCE;
 		if (!out[0] && filt[kind].sort == SORT_RELEVANCE) filt[kind].sort = SORT_TRENDING;
 		sfx_play(S_SELECT);
@@ -2231,6 +2232,7 @@ static void draw_top_browse(void)
 #else
 	snprintf(crumb, sizeof crumb, "3DS/2DS  /  %s", KIND_NAME[kind]);
 #endif
+	if (filt[kind].creator_uuid[0]) snprintf(crumb, sizeof crumb, "%s by %s", KIND_NAME[kind], filt[kind].creator_name);
 	top_header(crumb);
 	if (nitems && sel < nitems) {
 		draw_item_info(&items[sel], false);

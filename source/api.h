@@ -19,6 +19,7 @@ typedef struct {
 	char hex[12];
 	char name[96];
 	char creator[48];
+	char creator_uuid[40]; // Themezer creator id (for "Follow")
 	char desc[400];
 	char tags[200];        // "a, b, c"
 	int downloads, saves, badges;
@@ -62,6 +63,7 @@ typedef struct {
 	int ntags;            // active tags (all must match)
 	char tag_key[MAX_TAGS][TAG_LEN], tag_name[MAX_TAGS][TAG_LEN];
 	char query[128];
+	char creator_uuid[40], creator_name[48];   // only this creator's items (followed creators)
 } Filters;
 
 void filters_reset(Filters *f);

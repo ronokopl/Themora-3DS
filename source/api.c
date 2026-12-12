@@ -59,7 +59,7 @@ static void sadd_lit(Str *s, const char *t)
 }
 
 static const char *FIELDS_COMMON =
-	"hexId name description downloadCount saveCount isNSFW isAIGenerated tags { name } creator { username } "
+	"hexId name description downloadCount saveCount isNSFW isAIGenerated tags { name } creator { username uuid } "
 	"collagePreview { thumbUrl sdUrl } downloadUrl ";
 static const char *FIELDS_THEME =
 	"topImageUrl bottomImageUrl bgmPreviewUrl hasCustomSfx hasCustomCursor hasCustomFolderModel hasCustomGamecardIcon "
@@ -91,6 +91,7 @@ static void add_filter_args(Str *q, int kind, const Filters *f, bool logged_in, 
 {
 	char tmp[160];
 	if (f->query[0]) { sadd(q, ", query: "); sadd_lit(q, f->query); }
+	if (f->creator_uuid[0]) { sadd(q, ", creatorUuids: ["); sadd_lit(q, f->creator_uuid); sadd(q, "]"); }
 	if (tags && f->ntags) {
 		sadd(q, ", activeTags: [");
 		for (int i = 0; i < f->ntags; i++) { if (i) sadd(q, ", "); sadd_lit(q, f->tag_key[i]); }
@@ -243,6 +244,7 @@ static void parse_item(int kind, json_t *n, Item *it)
 	clean_text(it->name, sizeof it->name, jstr(n, "name"));
 	clean_text(it->desc, sizeof it->desc, jstr(n, "description"));
 	cpy(it->creator, sizeof it->creator, jstr(json_object_get(n, "creator"), "username"));
+	cpy(it->creator_uuid, sizeof it->creator_uuid, jstr(json_object_get(n, "creator"), "uuid"));
 	it->downloads = jint(n, "downloadCount");
 	it->saves = jint(n, "saveCount");
 	it->nsfw = jbool(n, "isNSFW");

@@ -15,6 +15,7 @@ static LibItem lib_it[LIB_MAX];
 static int lib_n;
 #define FOLLOW_MAX 50
 static char lib_follow[FOLLOW_MAX][48];
+static char lib_fuuid[FOLLOW_MAX][40];   // Themezer creator id ("" = not known yet)
 static int lib_nfollow;
 #define SETS_MAX 20
 typedef struct { char name[32]; char hex[SHUFFLE_MAX][12]; int n; } ShufSet;
@@ -103,6 +104,9 @@ static void lib_load(void)
 			char *nm = strchr(v, '\t');
 			if (nm && slot >= 0 && slot < CTAG_MAX) snprintf(lib_ctag[slot], sizeof lib_ctag[0], "%s", nm + 1);
 		} else if (!strcmp(line, "follow") && lib_nfollow < FOLLOW_MAX) {
+			char *u = strchr(v, '\t');
+			if (u) *u++ = 0;
+			snprintf(lib_fuuid[lib_nfollow], 40, "%s", u ? u : "");
 			snprintf(lib_follow[lib_nfollow++], 48, "%s", v);
 		} else if (!strcmp(line, "set") && lib_nsets < SETS_MAX) {
 			ShufSet *s = &lib_sets[lib_nsets];
@@ -160,7 +164,7 @@ static void lib_flush(void)
 		if (lib_it[i].rating || lib_it[i].tags || lib_it[i].nodup)
 			PUT("item\t%s %d %llu %d\n", lib_it[i].key, lib_it[i].rating, (unsigned long long)lib_it[i].tags, lib_it[i].nodup);
 	for (int j = 0; j < CTAG_MAX; j++) if (lib_ctag[j][0]) PUT("ctag\t%d\t%s\n", j, lib_ctag[j]);
-	for (int i = 0; i < lib_nfollow; i++) PUT("follow\t%s\n", lib_follow[i]);
+	for (int i = 0; i < lib_nfollow; i++) PUT("follow\t%s\t%s\n", lib_follow[i], lib_fuuid[i]);
 	for (int i = 0; i < lib_nsets; i++) {
 		PUT("set\t%s\t", lib_sets[i].name);
 		for (int j = 0; j < lib_sets[i].n; j++) PUT("%s%s", j ? "," : "", lib_sets[i].hex[j]);
@@ -310,6 +314,7 @@ static void browse_search_for(int k, const char *q)
 	if (bgm_state) stop_bgm();
 	kind = k >= 0 && k < K_COUNT ? k : K_THEME;
 	snprintf(filt[kind].query, sizeof filt[kind].query, "%s", q);
+	filt[kind].creator_uuid[0] = filt[kind].creator_name[0] = 0;
 	page[kind] = 1;
 	sel = 0;
 	mode = M_BROWSE;
@@ -331,16 +336,18 @@ static void more_like_this(const Item *it)
 	browse_search_for(it->kind, q);
 }
 
-static void follow_toggle(const char *creator)
+static void follow_toggle(const char *creator, const char *uuid)
 {
 	if (!creator || !creator[0]) { toast("No creator for this one", C_AMBER); sfx_play(S_ERROR); return; }
 	int i = lib_follow_find(creator);
 	if (i >= 0) {
 		memmove(lib_follow[i], lib_follow[i + 1], sizeof lib_follow[0] * (lib_nfollow - i - 1));
+		memmove(lib_fuuid[i], lib_fuuid[i + 1], sizeof lib_fuuid[0] * (lib_nfollow - i - 1));
 		lib_nfollow--;
 		toast("Unfollowed", C_DIM);
 		sfx_play(S_BACK);
 	} else if (lib_nfollow < FOLLOW_MAX) {
+		snprintf(lib_fuuid[lib_nfollow], 40, "%s", uuid ? uuid : "");
 		snprintf(lib_follow[lib_nfollow++], 48, "%s", creator);
 		char m[96];
 		snprintf(m, sizeof m, "Following %s (Menu > Extras)", creator);
@@ -348,6 +355,89 @@ static void follow_toggle(const char *creator)
 		sfx_play(S_TOGGLE);
 	}
 	lib_touch();
+}
+
+// ---- searching a followed creator's themes (Themezer's creator filter; the words search
+// doesn't look at creator names)
+static volatile int fr_state;   // 0 idle, 1 looking up, 2 done
+static int fr_idx;
+static char fr_name[48], fr_uuid[40];
+
+static void follow_show(const char *name, const char *uuid)
+{
+	if (bgm_state) stop_bgm();
+#ifdef PLAZA
+	if (src != SRC_TZ) { src = SRC_TZ; for (int k = 0; k < K_COUNT; k++) page[k] = 1; }
+#endif
+	kind = K_THEME;
+	Filters *f = &filt[kind];
+	f->query[0] = 0;
+	snprintf(f->creator_uuid, sizeof f->creator_uuid, "%s", uuid);
+	snprintf(f->creator_name, sizeof f->creator_name, "%s", name);
+	page[kind] = 1;
+	sel = 0;
+	mode = M_BROWSE;
+	request_search();
+	char m[120];
+	snprintf(m, sizeof m, "Themes by %s  (" G_Y " search shows everything again)", name);
+	toast(m, C_GREEN_L);
+	sfx_play(S_OPEN);
+}
+
+// (job, on loader 0 with its own connection) Themezer user name -> creator id
+static void follow_resolve_job(void *arg)
+{
+	(void)arg;
+	char body[300], err[96];
+	json_t *nm = json_string(fr_name);
+	char *lit = nm ? json_dumps(nm, JSON_ENCODE_ANY) : NULL;
+	json_decref(nm);
+	char q[200];
+	snprintf(q, sizeof q, "{ users { creator(username: %s) { uuid } } }", lit ? lit : "\"\"");
+	free(lit);
+	json_t *jq = json_pack("{s:s}", "query", q);
+	char *js = jq ? json_dumps(jq, 0) : NULL;
+	json_decref(jq);
+	snprintf(body, sizeof body, "%s", js ? js : "{}");
+	free(js);
+	Buf b = { 0 };
+	fr_uuid[0] = 0;
+	if (fetch(lconn[0], API_URL, body, &b, NULL, 0, err, sizeof err, NULL, NULL, 0) == 200 && b.data) {
+		json_error_t je;
+		json_t *r = json_loadb((char *)b.data, b.len, 0, &je);
+		const char *u = json_string_value(json_object_get(json_object_get(json_object_get(json_object_get(r, "data"), "users"), "creator"), "uuid"));
+		if (u) snprintf(fr_uuid, sizeof fr_uuid, "%s", u);
+		json_decref(r);
+	}
+	free(b.data);
+	fr_state = 2;
+}
+
+static void follow_search(int i)
+{
+	if (i < 0 || i >= lib_nfollow) return;
+	if (lib_fuuid[i][0]) { follow_show(lib_follow[i], lib_fuuid[i]); return; }
+	if (fr_state == 1) return;
+	fr_idx = i;
+	snprintf(fr_name, sizeof fr_name, "%s", lib_follow[i]);
+	fr_state = 1;
+	if (!jobs_run(follow_resolve_job, NULL, 0)) { fr_state = 0; return; }
+	toast("Looking them up...", C_DIM);
+}
+
+// (main loop) the lookup finished
+static void follow_tick(void)
+{
+	if (fr_state != 2) return;
+	fr_state = 0;
+	if (fr_idx < lib_nfollow && !strcmp(lib_follow[fr_idx], fr_name) && fr_uuid[0]) {
+		snprintf(lib_fuuid[fr_idx], 40, "%s", fr_uuid);
+		lib_touch();
+		if (mode == M_XLIST) follow_show(fr_name, fr_uuid);
+	} else if (!fr_uuid[0]) {
+		// not on Themezer (e.g. a Theme Plaza creator): search the name on the current site
+		if (mode == M_XLIST) browse_search_for(K_THEME, fr_name);
+	}
 }
 
 static const char *season_query(const char **label)
@@ -735,8 +825,8 @@ static void xlist_action(bool a, bool x)
 	if (xl_sel >= n) return;
 	switch (xl_type) {
 	case XL_FOLLOW:
-		if (a) browse_search_for(K_THEME, lib_follow[xl_sel]);
-		if (x) follow_toggle(lib_follow[xl_sel]);
+		if (a) follow_search(xl_sel);
+		if (x) follow_toggle(lib_follow[xl_sel], NULL);
 		break;
 	case XL_SETS:
 		if (a) {
@@ -1207,7 +1297,7 @@ static bool detail_row_input(u32 down, touchPosition tp)
 	bool local = det_local();
 	if (hit(B_DX1, tp)) {
 		if (local) { xtag_on = true; tg_sel = 0; tg_scroll = 0; sfx_play(S_OPEN); }
-		else follow_toggle(det.creator);
+		else follow_toggle(det.creator, det.hex[0] == 'P' ? "" : det.creator_uuid);
 		return true;
 	}
 	if (hit(B_DX2, tp)) {
@@ -1246,6 +1336,7 @@ static void shuffle_set_keyboard(void)
 static void extras_tick(void)
 {
 	ach_check();
+	follow_tick();
 	random_splash_tick();
 	roulette_tick();
 	if (want_kb_set) { want_kb_set = false; shuffle_set_keyboard(); }
