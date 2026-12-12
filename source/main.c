@@ -292,16 +292,17 @@ typedef struct { char *key; u8 *data; size_t len; } DwItem;
 static DwItem dwq[DW_MAX];
 static int dw_n;
 static LightLock dw_lk = 1;
+static size_t dw_bytes;
 
 static void dw_add(const char *key, const u8 *data, size_t len)
 {
-	if (len > 512 * 1024) return;
+	if (len > 512 * 1024 || dw_bytes + len > 2u << 20) return;   // (at most 2 MB waiting)
 	u8 *d = malloc(len);
 	char *k = strdup(key);
 	if (!d || !k) { free(d); free(k); return; }
 	memcpy(d, data, len);
 	LightLock_Lock(&dw_lk);
-	if (dw_n < DW_MAX) { dwq[dw_n++] = (DwItem){ k, d, len }; d = NULL; k = NULL; }
+	if (dw_n < DW_MAX) { dwq[dw_n++] = (DwItem){ k, d, len }; dw_bytes += len; d = NULL; k = NULL; }
 	LightLock_Unlock(&dw_lk);
 	free(d); free(k);   // (queue full: this one just isn't kept)
 }
@@ -845,7 +846,7 @@ static bool list_preview(NetConn *c, const char *spec, Pixels *fit, Buf *bp, cha
 }
 
 // ---- the last previews shown, kept decoded in memory: going back to one is instant
-#define PVM_N 24
+#define PVM_N 10   // (~150 KB each: the app has little memory to spare)
 typedef struct { char key[600]; Pixels px; bool none; u32 used; } PvMem;
 static PvMem pvm[PVM_N];
 static LightLock pvm_lk = 1;
@@ -1113,7 +1114,7 @@ static void dw_thread(void *arg)
 		if (osGetTime() < g_load_busy_at + 2000 || theme_install_busy()) continue;
 		DwItem it = { 0 };
 		LightLock_Lock(&dw_lk);
-		if (dw_n) { it = dwq[0]; memmove(dwq, dwq + 1, sizeof dwq[0] * (dw_n - 1)); dw_n--; }
+		if (dw_n) { it = dwq[0]; memmove(dwq, dwq + 1, sizeof dwq[0] * (dw_n - 1)); dw_n--; dw_bytes -= it.len; }
 		LightLock_Unlock(&dw_lk);
 		if (!it.key) continue;
 		u64 t0 = osGetTime();
@@ -2397,6 +2398,12 @@ static bool input_install_overlay(u32 down, touchPosition tp, bool *quit)
 static Rect B_D_BACK = { 2, 2, 64, 24 };
 static Rect B_D_DL0 = { 10, 34, 300, 46 }, B_D_DL;
 static Rect B_D_INST = { 194, 34, 116, 46 };
+static const Rect B_D_INST0 = { 194, 34, 116, 46 };
+// opened from Downloaded and it's on the SD card: no download button, Install is the big one (A)
+static bool det_local(void)
+{
+	return detail_from == M_LIST && det.kind != K_BADGE && (det.hex[0] == '~' || list_find(&g_hist, det.kind, det.hex) >= 0);
+}
 static Rect B_D_FAV = { 10, 88, 146, 38 }, B_D_BGM = { 164, 88, 146, 38 };
 static Rect B_D_FULL = { 10, 132, 146, 38 }, B_D_SFX = { 164, 132, 146, 38 };
 
@@ -2424,14 +2431,19 @@ static void draw_bottom_detail(void)
 	int st = dl_state_of(det.kind, det.hex, &frac);
 	char m[96];
 	B_D_DL = B_D_DL0;
+	B_D_INST = B_D_INST0;
+	bool local = det_local();
+	if (local) { B_D_INST = B_D_DL0; B_D_DL = (Rect){ 0, 0, 0, 0 }; }
 	if (det.kind != K_BADGE) {
-		B_D_DL.w = 178;
+		if (!local) B_D_DL.w = 178;
 		bool mine = !strcmp(inst_after, det.hex) || (theme_install_busy() && !strcmp(g_tinst.hex, det.hex));
 		bool done = theme_pending && !strcmp(g_tinst.hex, det.hex) && !mine;
-		button(B_D_INST, done ? I_CHECK : I_PLAY, mine ? "Installing..." : done ? "Installed" : "Install",
+		button(B_D_INST, done ? I_CHECK : I_PLAY, mine ? "Installing..." : done ? "Installed" : local ? G_A " Install" : "Install",
 		       det_loading ? 3 : mine || done ? 2 : 1);
 	}
-	if (st == Q_ACTIVE || st == Q_SAVING) {
+	if (local) {
+		// (no download button)
+	} else if (st == Q_ACTIVE || st == Q_SAVING) {
 		rrect(B_D_DL.x, B_D_DL.y, B_D_DL.w, B_D_DL.h, 12, C_CARD2);
 		snprintf(m, sizeof m, st == Q_SAVING ? "Saving to SD..." : frac >= 0 ? "Downloading  %d%%" : "Downloading...", (int)(frac * 100));
 		text(B_D_DL.x + B_D_DL.w / 2, B_D_DL.y + 6, 0.52f, C_TEXT, C2D_AlignCenter, m);
@@ -2469,7 +2481,8 @@ static void draw_bottom_detail(void)
 	text(160, 178, 0.42f, C_DIM2, C2D_AlignCenter, where);
 	rect(0, 214, 320, 26, rgba(P_BG, 0xe0));
 	text(160, 219, 0.42f, C_DIM, C2D_AlignCenter,
-	     G_A " Get  " G_X " Fav  " G_Y " BGM  " G_L " Sounds  " G_R " Full  " G_B " Back");
+	     det_local() ? G_A " Install  " G_X " Fav  " G_Y " BGM  " G_L " Sounds  " G_R " Full  " G_B " Back"
+	                 : G_A " Get  " G_X " Fav  " G_Y " BGM  " G_L " Sounds  " G_R " Full  " G_B " Back");
 }
 
 // ================================================================ FULL PREVIEW
@@ -4767,7 +4780,7 @@ int main(int argc, char **argv)
 		if (tlog_on && lst.st_size > 256 * 1024) { FILE *f = fopen(APP_DIR "/timing_log.txt", "w"); if (f) fclose(f); }
 		tlog("==== Themora " APP_VERSION " started ====");
 	}
-	cache_init(16u << 20);
+	cache_init(12u << 20);
 	disk_cache_init(APP_DIR "/imgcache");
 	tlog("startup: caches ready");
 	// (core 1 belongs to the system's Wi-Fi/SD services - leave it alone; core 2 only on New 3DS)
@@ -5053,7 +5066,10 @@ int main(int argc, char **argv)
 			if (down & KEY_B) { mode = detail_from; sfx_play(S_BACK); if (bgm_state) stop_bgm(); }
 			if (mode != M_DETAIL && sfx_state) { tsfx_clear(); sfx_state = 0; sfx_hex[0] = 0; }
 			else {
-				if ((down & KEY_A) && ready && det.hex[0] != '~') {
+				if ((down & KEY_A) && ready && det_local()) {
+					if (det.kind == K_THEME && !theme_install_busy()) { imenu = 1; sfx_play(S_OPEN); }
+					else if (!theme_install_busy()) install_det();
+				} else if ((down & KEY_A) && ready && det.hex[0] != '~') {
 					int st = dl_state_of(det.kind, det.hex, NULL);
 					if (st < 0 || st >= Q_DONE) enqueue(&det); else { mode = M_QUEUE; sfx_play(S_OPEN); }
 				}

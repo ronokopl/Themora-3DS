@@ -348,7 +348,12 @@ static void start(int job, ThreadFunc fn, void *arg, int steps, const char *hex,
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	th = threadCreate(fn, arg, 32 * 1024, prio - 1, -2, false);   // above the UI: it's short
 	if (!th) th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
-	if (!th) { running = false; fail("Couldn't start the installer"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
+	if (!th) {
+		// (not enough free memory for the thread: free the picture caches and try once more)
+		cache_clear();
+		th = threadCreate(fn, arg, 32 * 1024, prio + 1, -2, false);
+	}
+	if (!th) { running = false; fail("Couldn't start the installer (out of memory)"); if (job != TJ_SPLASH) aptSetHomeAllowed(true); }
 }
 
 void theme_install_start(const char *path, const char *hex, const char *name, int mode)
