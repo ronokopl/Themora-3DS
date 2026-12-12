@@ -26,7 +26,10 @@ Everything you download shows up straight away in **Anemone3DS**.
 | 🌍 **Two theme sites in one** | Themezer (the default, with the most features) and Theme Plaza. Switch with the **TZ / Plaza** button next to the tabs. |
 | 🎨 **Find exactly what you want** | Themes, splash screens and badge sets with the same filters as Themezer's website: sort, tags, colours, BGM, custom cursor, sounds, layout types and more. Tap a filter to see all its choices at once, pick several tags together and search every tag (adult tags too when your account shows adult content). |
 | 🪄 **Install in the app** | Tap **Install** and a theme goes straight onto your HOME Menu (with music, without music, or only its music), or a splash becomes your Luma3DS boot splash. No Anemone3DS needed. |
-| 🔀 **Theme shuffle** | Pick 2–10 downloaded themes and install them as a HOME Menu shuffle. |
+| 🔀 **Theme shuffle** | Pick 2–10 downloaded themes and install them as a HOME Menu shuffle, or save them as a named **shuffle set** to install again in one tap. |
+| 🏷️ **Tags & ratings** | Tag your downloads (32 ready-made tags, or make your own like folders) and give them 1–5 stars, then filter and sort by them. |
+| 🎰 **Extras** | Theme of the day, seasonal picks, recently viewed, followed creators, a theme roulette, a duplicate finder, a storage view, achievements and a random boot splash each time you open the app. |
+| 📱 **Share** | Show a QR code for any theme so a friend can open it on their phone. |
 | 📂 **Your downloads** | Everything in `/Themes`, `/Splashes` and `/Badges` on your SD card (also what you got with Anemone3DS), in separate tabs, sorted and filtered (by colour too) how you like, favorites on top, with each theme's icon and smooth touch scrolling. Each one opens a full details page with its previews, music and sounds. |
 | ⬇️ **Download queue** | Pick as many items as you like. They download one after another with a progress bar. |
 | 🎵 **Hear before you install** | Play a theme's **background music** and try its **sound effects** (cursor, opening apps, folders…) before downloading. |
@@ -101,7 +104,7 @@ It checks GitHub when it starts and tells you when a new version is out. No FTP 
 
 ### Downloaded list
 
-**Menu → Downloaded** has a tab each for themes, splashes and badges (D-pad left/right). **L** changes the sort, **Y** installs, **R** adds a theme to the shuffle (then tap **Install shuffle**), **X** deletes. Drag with the stylus to scroll.
+**Menu → Downloaded** has a tab each for themes, splashes and badges (D-pad left/right). **L** changes the sort and filters (colour, your tags, your rating), **Y** installs, **R** adds a theme to the shuffle (then tap **Shuffle**, or press **ZR** to save the picked themes as a shuffle set), **X** deletes. Drag with the stylus to scroll.
 
 ### Controls
 
