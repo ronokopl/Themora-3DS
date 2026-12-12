@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include "update.h"
 #include "net.h"
 #include "store.h"
@@ -178,7 +179,13 @@ static bool install_cia(const char *path)
 	g_up.total = size;
 
 	aptSetHomeAllowed(false);
+	svcSleepThread(300 * 1000000LL);   // let the app's background work stop first
 	bool r = install_cia_inner(f, size);
+	if (!r) {
+		// one more try from the start before giving up
+		f = fopen(path, "rb");
+		if (f) { g_up.now = 0; set_msg(UP_INSTALLING, "Installing... (second try)"); svcSleepThread(500 * 1000000LL); r = install_cia_inner(f, size); }
+	}
 	aptSetHomeAllowed(true);
 	return r;
 }
@@ -215,7 +222,7 @@ static bool install_cia_inner(FILE *f, u32 size)
 		AM_CancelCIAInstall(h);
 		amExit();
 		char m[96];
-		snprintf(m, sizeof m, "Install failed while writing (0x%08lX)", (unsigned long)rc);
+		snprintf(m, sizeof m, "Install failed while writing (0x%08lX at %lu/%lu KB)", (unsigned long)rc, (unsigned long)(off >> 10), (unsigned long)(size >> 10));
 		set_msg(UP_ERROR, m);
 		return false;
 	}
@@ -248,6 +255,12 @@ static void do_install(void)
 		if (code > 0) snprintf(m, sizeof m, "Download failed: HTTP %d", code);
 		else snprintf(m, sizeof m, "Download failed: %s", err);
 		set_msg(UP_ERROR, m);
+		return;
+	}
+	struct stat st;
+	if (asset_size && (stat(TMP_PATH, &st) != 0 || (u32)st.st_size != asset_size)) {
+		remove(TMP_PATH);
+		set_msg(UP_ERROR, "The download was incomplete. Try again.");
 		return;
 	}
 	if (g_up.is_cia) {
@@ -320,6 +333,8 @@ void update_check(void) { start(1); }
 void update_install(void) { if (g_up.state == UP_AVAILABLE) start(2); }
 void update_cancel(void) { cancel = true; }
 bool update_busy(void) { return running; }
+// downloading or installing an update (not just checking for one)
+bool update_installing(void) { return running && job != 1; }
 
 void update_install_file(const char *path)
 {

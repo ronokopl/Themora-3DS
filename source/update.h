@@ -24,6 +24,7 @@ void update_check(void);        // async
 void update_install(void);      // async; only when state == UP_AVAILABLE
 void update_cancel(void);
 bool update_busy(void);
+bool update_installing(void);
 // Installs a .cia that is already on the SD card (used by the self-test).
 void update_install_file(const char *path);
 // After a successful CIA install: relaunch the new version when the app exits.

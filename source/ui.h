@@ -6,7 +6,7 @@
 #include "image.h"
 
 extern u32 C_BG, C_BG2, C_CARD, C_CARD2, C_LINE, C_TEXT, C_DIM, C_DIM2, C_GREEN, C_GREEN_D, C_GREEN_L,
-	C_PINK, C_PURPLE, C_RED, C_AMBER, C_SHADE, C_WHITE_A;
+	C_PINK, C_PURPLE, C_RED, C_AMBER, C_SHADE, C_WHITE_A, C_ON_ACC;
 extern float g_time;
 
 // 3DS system-font button glyphs

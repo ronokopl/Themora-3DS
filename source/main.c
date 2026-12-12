@@ -181,7 +181,9 @@ static volatile bool g_paused;
 static volatile u64 g_resume_at;   // after coming back, the screen gets a head start before background work
 static void bg_pause_wait(void)
 {
-	while ((g_paused || osGetTime() < g_resume_at) && !quitting) svcSleepThread(50 * 1000000LL);
+	// (also while an update downloads/installs: nothing else touches the SD card then. Not
+	// during the quick check at startup, or every preview would wait for GitHub)
+	while ((g_paused || osGetTime() < g_resume_at || update_installing()) && !quitting) svcSleepThread(50 * 1000000LL);
 }
 static aptHookCookie apt_cookie;
 static void apt_hook(APT_HookType h, void *p)
@@ -654,6 +656,120 @@ static bool splash_pixels(const char *path, Pixels *out)
 	return ok;
 }
 
+// ---- each downloaded item's main colour (for the Colour filter in Downloaded), worked out from
+// its preview picture and kept in colors.txt: one "<path hash> <colour>" line per item.
+// 0 = no colour found, 1..NCOLORS-1 = COLOR_LABEL index.
+#define COL_MAX 2048
+static LightLock col_lk = 1;
+static u32 col_key[COL_MAX];
+static s8 col_val[COL_MAX];
+static int col_n;
+static volatile int col_gen;      // bumped when a colour is added (the list filters again)
+static bool col_loaded, col_unsaved;
+
+static u32 col_hash(const char *path)
+{
+	u32 h = 2166136261u;
+	for (const char *c = path; *c; c++) h = (h ^ (u8)*c) * 16777619u;
+	return h ? h : 1;
+}
+
+static int col_get(const char *path)
+{
+	if (!path[0]) return -1;
+	u32 k = col_hash(path);
+	int r = -1;
+	LightLock_Lock(&col_lk);
+	for (int i = 0; i < col_n; i++) if (col_key[i] == k) { r = col_val[i]; break; }
+	LightLock_Unlock(&col_lk);
+	return r;
+}
+
+static void col_set(const char *path, int c)
+{
+	if (!path[0]) return;
+	u32 k = col_hash(path);
+	LightLock_Lock(&col_lk);
+	int i = 0;
+	while (i < col_n && col_key[i] != k) i++;
+	if (i == col_n && col_n < COL_MAX) { col_key[col_n] = k; col_n++; }
+	if (i < col_n && (i == col_n - 1 || col_val[i] != c)) { col_val[i] = (s8)c; col_unsaved = true; col_gen++; }
+	LightLock_Unlock(&col_lk);
+}
+
+static void col_load(void)
+{
+	if (col_loaded) return;
+	col_loaded = true;
+	FILE *f = fopen(APP_DIR "/colors.txt", "r");
+	if (!f) return;
+	unsigned long k; int c;
+	LightLock_Lock(&col_lk);
+	while (col_n < COL_MAX && fscanf(f, "%lx %d", &k, &c) == 2) { col_key[col_n] = (u32)k; col_val[col_n] = (s8)c; col_n++; }
+	LightLock_Unlock(&col_lk);
+	fclose(f);
+	col_gen++;
+}
+
+static void col_save(void)
+{
+	if (!col_unsaved) return;
+	LightLock_Lock(&col_lk);
+	col_unsaved = false;
+	int n = col_n;
+	static u32 k[COL_MAX];
+	static s8 v[COL_MAX];
+	memcpy(k, col_key, sizeof k[0] * n);
+	memcpy(v, col_val, n);
+	LightLock_Unlock(&col_lk);
+	LightLock_Lock(&g_sdlk);
+	FILE *f = fopen(APP_DIR "/colors.txt", "w");
+	if (f) {
+		for (int i = 0; i < n; i++) fprintf(f, "%08lx %d" "\n", (unsigned long)k[i], v[i]);
+		fclose(f);
+	}
+	LightLock_Unlock(&g_sdlk);
+}
+
+// The picture's main colour: the most common strong hue, else black or white.
+static int col_of(const Pixels *p)
+{
+	int hue[9] = { 0 }, dark = 0, light = 0, n = 0;
+	long lum = 0;
+	int step = p->w * p->h > 20000 ? 3 : 1;
+	for (int y = 0; y < p->h; y += step)
+		for (int x = 0; x < p->w; x += step) {
+			u32 c = p->px[y * p->w + x];
+			if ((c & 255) < 128) continue;   // transparent
+			int r = c >> 24, g = (c >> 16) & 255, b = (c >> 8) & 255;
+			int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+			n++;
+			lum += (r * 3 + g * 6 + b) / 10;
+			int d = mx - mn;
+			if (mx > 60 && d * 100 > mx * 35) {
+				float h;
+				if (mx == r) h = 60.0f * (g - b) / d;
+				else if (mx == g) h = 120 + 60.0f * (b - r) / d;
+				else h = 240 + 60.0f * (r - g) / d;
+				if (h < 0) h += 360;
+				int k = h < 15 ? 1 : h < 40 ? 2 : h < 65 ? 3 : h < 160 ? 4 : h < 195 ? 5 : h < 255 ? 6 : h < 290 ? 7 : h < 340 ? 8 : 1;
+				hue[k]++;
+			} else if (mx < 70) dark++;
+			else if (mn > 190) light++;
+		}
+	if (!n) return 0;
+	int best = 1;
+	for (int i = 2; i <= 8; i++) if (hue[i] > hue[best]) best = i;
+	if (hue[best] * 100 >= n * 12) return best;
+	if (dark || light) return dark >= light ? 9 : 10;
+	return lum / n < 128 ? 9 : 10;
+}
+
+static void col_note(const char *path, const Pixels *p)
+{
+	if (path[0] && p->px && col_get(path) < 0) col_set(path, col_of(p));
+}
+
 // The preview of a downloaded item from its own file (preview.png, or a splash's screens),
 // saved decoded so the next time is one quick read.
 static bool local_preview(const char *path, Pixels *fit)
@@ -694,18 +810,18 @@ static bool list_preview(NetConn *c, const char *spec, Pixels *fit, Buf *bp, cha
 	wd("loader: list preview");
 	// fastest first: already decoded (raw), then pictures in memory/on the SD card, then the network
 	snprintf(key, sizeof key, "pv:%s", path);
-	if (path[0] && raw_get(key, fit)) return true;
+	if (path[0] && raw_get(key, fit)) { col_note(path, fit); return true; }
 	if (thumb[0] && (cache_get(thumb, &d, &n, 0) || disk_cache_get(thumb, &d, &n))) {
 		ok = img_decode(d, n, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
 		free(d);
 		img_free(&full);
-		if (ok) { if (path[0]) raw_put(key, fit); return true; }
+		if (ok) { if (path[0]) raw_put(key, fit); col_note(path, fit); return true; }
 	}
-	if (local_preview(path, fit)) return true;
+	if (local_preview(path, fit)) { col_note(path, fit); return true; }
 	if (thumb[0] && fetch(c, thumb, NULL, bp, NULL, 0, err, errlen, NULL, NULL, 0) == 200) {
 		ok = img_decode(bp->data, bp->len, 600, &full) && img_fit(&full, PV_W, PV_H, fit);
 		img_free(&full);
-		if (ok && path[0]) raw_put(key, fit);
+		if (ok && path[0]) { raw_put(key, fit); col_note(path, fit); }
 	}
 	return ok;
 }
@@ -1123,7 +1239,7 @@ static void worker(void *arg)
 }
 
 // ================================================================ app state
-enum { M_BROWSE, M_DETAIL, M_FULL, M_FILTER, M_QUEUE, M_MENU, M_LIST, M_ACCOUNT, M_SFX, M_BADGES, M_ABOUT, M_UPDATE, M_PICK };
+enum { M_BROWSE, M_DETAIL, M_FULL, M_FILTER, M_QUEUE, M_MENU, M_LIST, M_ACCOUNT, M_SFX, M_BADGES, M_ABOUT, M_UPDATE, M_PICK, M_LFILT };
 static int mode = M_BROWSE, detail_from = M_BROWSE, menu_from = M_BROWSE;
 static bool logged_in;
 static bool autotest;
@@ -1973,7 +2089,7 @@ static void draw_bottom_browse(void)
 		}
 		// corner markers
 		if (items[i].nsfw) { rrect(x + 6, y + 5, 26, 12, 6, rgba(0xb91c1c, 0xe0)); text(x + 9, y + 5.5f, 0.36f, rgba(0xffffff, 255), 0, "18+"); }
-		if (list_find(&g_hist, items[i].kind, items[i].hex) >= 0) { circle(x + CELL_W - 12, y + 11, 6, C_GREEN); icon(I_CHECK, x + CELL_W - 12, y + 11, 7, rgba(0xffffff, 255)); }
+		if (list_find(&g_hist, items[i].kind, items[i].hex) >= 0) { circle(x + CELL_W - 12, y + 11, 6, C_GREEN); icon(I_CHECK, x + CELL_W - 12, y + 11, 7, C_ON_ACC); }
 		else if (dl_state_of(items[i].kind, items[i].hex, NULL) >= 0 && dl_state_of(items[i].kind, items[i].hex, NULL) <= Q_SAVING) {
 			circle(x + CELL_W - 12, y + 11, 6, C_CARD2); icon(I_DOWNLOAD, x + CELL_W - 12, y + 11, 7, C_GREEN_L);
 		}
@@ -2100,14 +2216,14 @@ static void draw_install_overlay(void)
 		if (inst_after[0] && !theme_install_busy()) text(160, 206, 0.4f, C_DIM2, C2D_AlignCenter, G_B " Hide (keeps going)");
 	} else if (inst_ui == 2 && g_tinst.job == TJ_SPLASH) {
 		circle(160, 70, 22, C_GREEN);
-		icon(I_CHECK, 160, 70, 18, rgba(0xffffff, 255));
+		icon(I_CHECK, 160, 70, 18, C_ON_ACC);
 		text(160, 98, 0.62f, C_GREEN_L, C2D_AlignCenter, "Splash installed!");
 		text_wrap(36, 120, 0.42f, C_DIM, 248, 3,
 		          "You'll see it the next time you turn on your 3DS. (In Luma3DS settings, the boot splash must be on.)");
 		button(B_I_LATER, I_CHECK, G_A " OK", 1);
 	} else if (inst_ui == 2) {
 		circle(160, 70, 22, C_GREEN);
-		icon(I_CHECK, 160, 70, 18, rgba(0xffffff, 255));
+		icon(I_CHECK, 160, 70, 18, C_ON_ACC);
 		text(160, 98, 0.62f, C_GREEN_L, C2D_AlignCenter, g_tinst.job == TJ_SHUFFLE ? "Shuffle installed!" : inst_mode == TM_BGMONLY ? "Music installed!" : "Theme installed!");
 		text_wrap(36, 120, 0.42f, C_DIM, 248, 2, envIsHomebrew() ?
 		          "To see it, Themora closes and the console restarts." :
@@ -2877,7 +2993,7 @@ static void draw_bottom_pick(void)
 		else if (p->state == 3) rframe(p->x, y, p->w, PK_CH, 12, 1.2f, C_GREEN, bg);
 		float tx = p->x + 10;
 		if (p->dot) { circle(tx + 5, y + PK_CH / 2, 6, p->dot); tx += 16; }
-		u32 fg = p->state == 3 ? C_GREEN_L : p->state == 1 || p->state == 2 ? rgba(0xffffff, 255) : C_TEXT;
+		u32 fg = p->state == 3 ? C_GREEN_L : p->state == 1 ? C_ON_ACC : p->state == 2 ? rgba(0xffffff, 255) : C_TEXT;
 		text_fit(tx, y + 3.5f, 0.5f, fg, 0, p->x + p->w - tx - 8, p->label);
 	}
 	if (pk_row == R_TAG && pk_n <= 3) {
@@ -3521,6 +3637,9 @@ static Rect B_L_OPEN = { 10, 206, 146, 30 }, B_L_DEL = { 164, 206, 146, 30 };
 static const char *LTAB_NAME[3] = { "Themes", "Splashes", "Badges" };
 static const char *LSORT_NAME[4] = { "Newest", "Oldest", "Name A-Z", "Creator" };
 static int ltab, lsort;
+static int lfcol, lfsrc;   // Downloaded filters: colour (COLOR_LABEL index, 0 = any), 0 all / 1 got in Themora / 2 other SD files
+static const char *LSRC_NAME[3] = { "All", "Got with Themora", "Other SD files" };
+static volatile bool cp_running;   // the colour check (below) is running
 static int lv[LIST_MAX], lv_n;
 static char shuf[SHUFFLE_MAX][12];   // themes picked for shuffle (history hex ids)
 static int shuf_n;
@@ -3547,16 +3666,23 @@ static void lv_build(void)
 {
 	// only when something changed (favorites are looked up per entry)
 	static const List *s_l;
-	static int s_n = -1, s_fn = -1, s_tab = -1, s_sort = -1;
-	if (!lv_dirty && s_l == cur_list && s_n == cur_list->n && s_fn == g_favs.n && s_tab == ltab && s_sort == lsort) return;
+	static int s_n = -1, s_fn = -1, s_tab = -1, s_sort = -1, s_col = -1, s_src = -1, s_gen = -1;
+	bool hist = cur_list == &g_hist;
+	int fc = hist ? lfcol : 0, fs = hist ? lfsrc : 0, gen = fc ? col_gen : 0;
+	if (!lv_dirty && s_l == cur_list && s_n == cur_list->n && s_fn == g_favs.n && s_tab == ltab && s_sort == lsort
+	    && s_col == fc && s_src == fs && s_gen == gen) return;
 	lv_dirty = false;
-	s_l = cur_list; s_n = cur_list->n; s_fn = g_favs.n; s_tab = ltab; s_sort = lsort;
+	s_l = cur_list; s_n = cur_list->n; s_fn = g_favs.n; s_tab = ltab; s_sort = lsort; s_col = fc; s_src = fs; s_gen = gen;
 	for (int i = 0; i < cur_list->n; i++)
 		lv_fav[i] = cur_list == &g_hist && list_find(&g_favs, cur_list->e[i].kind, cur_list->e[i].hex) >= 0;
 	lv_n = 0;
 	for (int i = 0; i < cur_list->n; i++) {
 		int k = cur_list->e[i].kind;
-		if ((ltab == 0 && k == K_THEME) || (ltab == 1 && k == K_SPLASH) || (ltab == 2 && k == K_BADGE)) lv[lv_n++] = i;
+		if (!((ltab == 0 && k == K_THEME) || (ltab == 1 && k == K_SPLASH) || (ltab == 2 && k == K_BADGE))) continue;
+		const Entry *e = &cur_list->e[i];
+		if (fs && (e->hex[0] == '~') != (fs == 2)) continue;
+		if (fc && col_get(e->path) != fc) continue;
+		lv[lv_n++] = i;
 	}
 	qsort(lv, lv_n, sizeof lv[0], lv_cmp);
 	if (lsel >= lv_n) lsel = lv_n ? lv_n - 1 : 0;
@@ -3933,6 +4059,7 @@ void open_list(List *l)
 	lsel = lscroll = 0;
 	del_idx = -1;
 	mode = M_LIST;
+	if (l == &g_hist) col_load();
 	ls_off = ls_vel = 0;
 	ls_drag = false;
 	lv_dirty = true;
@@ -3969,7 +4096,10 @@ static void draw_top_list(void)
 	background(400, 240);
 	bool hist = cur_list == &g_hist;
 	top_header(hist ? "Downloaded" : "Favorites");
-	if (!lv_n && cur_list->n) {
+	if (!lv_n && cur_list->n && hist && (lfcol || lfsrc)) {
+		text(200, 124, 0.55f, C_TEXT, C2D_AlignCenter, cp_running ? "Checking colours..." : "Nothing matches the filter");
+		text(200, 146, 0.45f, C_DIM, C2D_AlignCenter, "Change it with " G_L " or the Filtered button.");
+	} else if (!lv_n && cur_list->n) {
 		text(200, 124, 0.55f, C_TEXT, C2D_AlignCenter, "Nothing of this type here");
 		text(200, 146, 0.45f, C_DIM, C2D_AlignCenter, "Switch the type with " G_DPAD " left/right or tap the name.");
 	} else if (!cur_list->n) {
@@ -4003,16 +4133,27 @@ static void draw_top_list(void)
 	}
 	rect(0, 214, 400, 26, rgba(P_BG, 0xe0));
 	text(200, 219, 0.42f, C_DIM, C2D_AlignCenter,
-	     hist ? G_A " details  " G_Y " install  " G_R " shuffle  " G_L " sort  " G_X " delete" : G_A " details  " G_L " sort  " G_X " remove  " G_B " back");
+	     hist ? G_A " details  " G_Y " install  " G_R " shuffle  " G_L " sort/filter  " G_X " delete" : G_A " details  " G_L " sort  " G_X " remove  " G_B " back");
 	draw_toast(190);
 }
 
 static Rect B_L_TAB = { 68, 2, 148, 24 }, B_L_SORT = { 220, 2, 98, 24 };
-static Rect B_H_SHUF = { 6, 168, 308, 32 };
+// (with 2+ themes picked for a shuffle the bar gets a 4th button: Shuffle)
+static Rect B_H_SHUF = { 0, 0, 0, 0 };
 static Rect B_H_INST = { 6, 206, 100, 30 }, B_H_MARK = { 110, 206, 100, 30 }, B_H_DEL = { 214, 206, 100, 30 };
+static void list_bar_layout(void)
+{
+	if (shuf_n >= 2) {
+		B_H_INST = (Rect){ 4, 206, 76, 30 }; B_H_MARK = (Rect){ 83, 206, 76, 30 };
+		B_H_DEL = (Rect){ 162, 206, 76, 30 }; B_H_SHUF = (Rect){ 241, 206, 76, 30 };
+	} else {
+		B_H_INST = (Rect){ 6, 206, 100, 30 }; B_H_MARK = (Rect){ 110, 206, 100, 30 };
+		B_H_DEL = (Rect){ 214, 206, 100, 30 }; B_H_SHUF = (Rect){ 0, 0, 0, 0 };
+	}
+}
 
 
-static float list_area_h(void) { return (cur_list == &g_hist ? 4 : L_VIS) * L_H; }
+static float list_area_h(void) { return L_VIS * L_H; }
 static float list_max_off(void) { float m = lv_n * L_H - list_area_h(); return m > 0 ? m : 0; }
 
 static void draw_bottom_list(void)
@@ -4045,7 +4186,7 @@ static void draw_bottom_list(void)
 			char nb[4];
 			snprintf(nb, sizeof nb, "%d", shuf_find(e->hex) + 1);
 			circle(ix, y + 15, 10, C_GREEN);
-			text(ix, y + 8, 0.42f, rgba(0xffffff, 255), C2D_AlignCenter, nb);
+			text(ix, y + 8, 0.42f, C_ON_ACC, C2D_AlignCenter, nb);
 			ix -= 24;
 		}
 		if (fav) icon(I_HEART, ix, y + 15, 9, C_PINK);
@@ -4069,8 +4210,9 @@ static void draw_bottom_list(void)
 	snprintf(m, sizeof m, "< %s (%d) >", LTAB_NAME[ltab], lv_n);
 	rrect(B_L_TAB.x, B_L_TAB.y, B_L_TAB.w, B_L_TAB.h, 8, C_CARD);
 	text_fit(B_L_TAB.x + B_L_TAB.w / 2, B_L_TAB.y + 4, 0.46f, C_TEXT, C2D_AlignCenter, B_L_TAB.w - 8, m);
-	snprintf(m, sizeof m, G_L " %s", LSORT_NAME[lsort]);
-	button(B_L_SORT, I_FILTER, m, 0);
+	if (hist && (lfcol || lfsrc)) snprintf(m, sizeof m, G_L " Filtered");
+	else snprintf(m, sizeof m, G_L " %s", LSORT_NAME[lsort]);
+	button(B_L_SORT, I_FILTER, m, hist && (lfcol || lfsrc) ? 1 : 0);
 	bool any = lv_n > 0;
 	Entry *cur = lv_cur();
 	if (!hist) {
@@ -4078,21 +4220,265 @@ static void draw_bottom_list(void)
 		button(B_L_DEL, I_X, "Remove", any ? 4 : 3);
 		return;
 	}
-	// shuffle strip
+	list_bar_layout();
 	if (shuf_n >= 2) {
-		snprintf(m, sizeof m, "Install shuffle (%d themes)", shuf_n);
-		button(B_H_SHUF, I_LIST, m, theme_install_busy() ? 3 : 1);
-	} else {
-		rrect(B_H_SHUF.x, B_H_SHUF.y, B_H_SHUF.w, B_H_SHUF.h, 10, C_CARD);
-		text(160, B_H_SHUF.y + 4, 0.4f, C_DIM, C2D_AlignCenter, shuf_n ? "Pick 1 more theme for a shuffle" : "Theme shuffle: pick 2-10 themes with " G_R);
-		text(160, B_H_SHUF.y + 17, 0.36f, C_DIM2, C2D_AlignCenter, "HOME Menu then switches between them");
+		snprintf(m, sizeof m, "Shuffle %d", shuf_n);
+		button(B_H_SHUF, I_CHECK, m, theme_install_busy() ? 3 : 1);
 	}
 	bool can_inst = cur && cur->kind != K_BADGE;
 	button(B_H_INST, I_CHECK, "Install", can_inst ? 1 : 3);
 	bool marked = cur && shuf_find(cur->hex) >= 0;
-	button(B_H_MARK, I_LIST, marked ? "Unshuffle" : "Shuffle +", cur && cur->kind == K_THEME ? (marked ? 2 : 0) : 3);
+	button(B_H_MARK, I_LIST, marked ? (shuf_n >= 2 ? "Unpick" : "Unshuffle") : (shuf_n >= 2 ? "Pick" : "Shuffle +"), cur && cur->kind == K_THEME ? (marked ? 2 : 0) : 3);
 	bool armed = cur && del_idx == lv[lsel] && g_time - del_armed < 3;
 	button(B_H_DEL, I_TRASH, armed ? "Sure?" : "Delete", any ? 4 : 3);
+}
+
+// ================================================================ DOWNLOADED: SORT & FILTER
+// Same look as the Browse filter choices: sections of chips, tap one to pick it.
+// The colours of items not checked yet are worked out in the background, only once you pick a
+// colour, and saved (colors.txt), so it's a one-time wait.
+static volatile bool cp_running;
+static volatile int cp_done, cp_total;
+static Thread cp_th;
+static char (*cp_path)[256];
+static char (*cp_thumb)[300];
+
+static void colour_thread(void *arg)
+{
+	(void)arg;
+	u64 t0 = osGetTime();
+	for (int i = 0; i < cp_total && !quitting; i++) {
+		bg_pause_wait();
+		// previews you're looking at go first
+		while (osGetTime() < g_load_busy_at + 500 && !quitting) svcSleepThread(100 * 1000000LL);
+		const char *path = cp_path[i];
+		if (col_get(path) >= 0) { cp_done = i + 1; continue; }
+		Pixels px = { 0 }, full = { 0 };
+		bool ok = false;
+		char key[300];
+		snprintf(key, sizeof key, "pv:%s", path);
+		ok = raw_get(key, &px);   // (reads only: nothing new is written per item)
+		if (!ok && cp_thumb[i][0]) {
+			u8 *d; size_t n;
+			if (disk_cache_get(cp_thumb[i], &d, &n)) { ok = img_decode(d, n, 400, &px); free(d); }
+		}
+		if (!ok) {
+			size_t n = 0;
+			u8 *d = zip_entry(path, "preview.png", 4u << 20, &n);
+			if (d) { ok = img_decode(d, n, 400, &px); free(d); }
+		}
+		if (!ok && !strncasecmp(path, "sdmc:/Splashes/", 15) && splash_pixels(path, &full)) {
+			ok = img_fit(&full, 200, 240, &px);
+			img_free(&full);
+		}
+		col_set(path, ok ? col_of(&px) : 0);
+		img_free(&px);
+		cp_done = i + 1;
+		if ((i + 1) % 15 == 0) col_save();
+	}
+	col_save();
+	tlog("COLOURS: %d checked in %d ms", cp_total, (int)(osGetTime() - t0));
+	cp_running = false;
+}
+
+static void colour_pass_start(void)
+{
+	if (cp_running) return;
+	if (cp_th) { threadJoin(cp_th, U64_MAX); threadFree(cp_th); cp_th = NULL; }
+	if (!cp_path) cp_path = malloc(256 * LIST_MAX);
+	if (!cp_thumb) cp_thumb = malloc(300 * LIST_MAX);
+	if (!cp_path || !cp_thumb) return;
+	int n = 0;
+	for (int i = 0; i < g_hist.n; i++) {
+		const Entry *e = &g_hist.e[i];
+		if ((e->kind != K_THEME && e->kind != K_SPLASH) || !e->path[0] || col_get(e->path) >= 0) continue;
+		snprintf(cp_path[n], 256, "%s", e->path);
+		snprintf(cp_thumb[n], 300, "%s", e->thumb);
+		n++;
+	}
+	if (!n) return;
+	cp_total = n; cp_done = 0;
+	cp_running = true;
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	bool n3ds = false;
+	APT_CheckNew3DS(&n3ds);
+	cp_th = threadCreate(colour_thread, NULL, 48 * 1024, prio + 1, n3ds ? 2 : -2, false);
+	if (!cp_th) cp_th = threadCreate(colour_thread, NULL, 48 * 1024, prio + 1, -2, false);
+	if (!cp_th) cp_running = false;
+}
+
+enum { LF_HEAD = 100, LF_SORT, LF_COL, LF_SRC };
+#define LF_HEAD_H 20
+
+static void lf_build(void)
+{
+	bool hist = cur_list == &g_hist;
+	pk_n = 0;
+	PickOpt *o;
+#define ADD(t, i, st, ...) do { if (pk_n < PK_MAX) { o = &pk[pk_n++]; memset(o, 0, sizeof *o); o->type = t; o->idx = i; o->state = st; snprintf(o->label, sizeof o->label, __VA_ARGS__); } } while (0)
+	ADD(LF_HEAD, 0, 0, "Sort by");
+	for (int i = 0; i < 4; i++) ADD(LF_SORT, i, lsort == i, "%s", LSORT_NAME[i]);
+	if (hist) {
+		ADD(LF_HEAD, 0, 0, "Colour");
+		for (int i = 0; i < NCOLORS; i++) {
+			ADD(LF_COL, i, lfcol == i, "%s", COLOR_LABEL[i]);
+			if (i) o->dot = rgba(COLOR_RGB[i], 255);
+		}
+		ADD(LF_HEAD, 0, 0, "Show");
+		for (int i = 0; i < 3; i++) ADD(LF_SRC, i, lfsrc == i, "%s", LSRC_NAME[i]);
+	}
+#undef ADD
+	float x = 6, y = 0;
+	for (int i = 0; i < pk_n; i++) {
+		PickOpt *p = &pk[i];
+		if (p->type == LF_HEAD) {
+			if (i) y += PK_CH + 8;
+			p->x = 8; p->y = y; p->w = 300;
+			y += LF_HEAD_H; x = 6;
+			continue;
+		}
+		float w = text_w(0.5f, p->label) + 20 + (p->dot ? 16 : 0);
+		if (x + w > 314 && x > 6) { x = 6; y += PK_CH + 5; }
+		p->x = x; p->y = y; p->w = w;
+		x += w + 5;
+	}
+	pk_content_h = pk_n ? y + PK_CH : 0;
+	if (pk_sel >= pk_n || pk[pk_sel].type == LF_HEAD) pk_sel = 1;
+}
+
+static void open_lfilt(void)
+{
+	col_load();
+	mode = M_LFILT;
+	pk_scroll = 0;
+	pk_sel = 1;
+	lf_build();
+	for (int i = 0; i < pk_n; i++) if (pk[i].type == LF_SORT && pk[i].state) pk_sel = i;
+	sfx_play(S_OPEN);
+}
+
+static void close_lfilt(void)
+{
+	mode = M_LIST;
+	lsel = 0; ls_off = ls_vel = 0;
+	lv_dirty = true;
+	lv_build();
+	sfx_play(S_BACK);
+}
+
+static void lf_activate(int i)
+{
+	if (i < 0 || i >= pk_n) return;
+	PickOpt *p = &pk[i];
+	if (p->type == LF_SORT) lsort = p->idx;
+	else if (p->type == LF_SRC) lfsrc = p->idx;
+	else if (p->type == LF_COL) { lfcol = p->idx; if (lfcol) colour_pass_start(); }
+	else return;
+	lv_dirty = true;
+	sfx_play(S_TOGGLE);
+	lf_build();
+}
+
+static void draw_top_lfilt(void)
+{
+	background(400, 240);
+	bool hist = cur_list == &g_hist;
+	top_header(hist ? "Downloaded  /  Sort & filter" : "Favorites  /  Sort");
+	icon(I_FILTER, 22, 44, 16, C_GREEN_L);
+	text(36, 34, 0.75f, C_TEXT, 0, hist ? "Sort & filter" : "Sort");
+	lv_build();
+	char m[160];
+	snprintf(m, sizeof m, "%d %s match", lv_n, LTAB_NAME[ltab]);
+	text(14, 66, 0.55f, C_GREEN_L, 0, m);
+	float y = 90;
+	if (hist) {
+		snprintf(m, sizeof m, "Sorted: %s   Colour: %s   Show: %s", LSORT_NAME[lsort], COLOR_LABEL[lfcol], LSRC_NAME[lfsrc]);
+		text_fit(14, y, 0.46f, C_TEXT, 0, 372, m);
+		y += 24;
+		if (cp_running) {
+			spinner(22, y + 7, 6, C_GREEN);
+			snprintf(m, sizeof m, "Checking colours: %d of %d (only needed once)", cp_done, cp_total);
+			text(36, y, 0.46f, C_TEXT, 0, m);
+			y += 20;
+		}
+		text_wrap(14, y, 0.42f, C_DIM, 372, 3, "Colours are worked out from each item's preview picture, so they can be a bit off for themes with many colours.");
+	}
+	rect(0, 214, 400, 26, rgba(P_BG, 0xe0));
+	text(200, 219, 0.42f, C_DIM, C2D_AlignCenter, G_DPAD " move   " G_A " pick   " G_B " done");
+	draw_toast(190);
+}
+
+static void draw_bottom_lfilt(void)
+{
+	background(320, 240);
+	pk_clamp();
+	for (int i = 0; i < pk_n; i++) {
+		PickOpt *p = &pk[i];
+		float y = PK_TOP + 2 + p->y - pk_scroll;
+		if (y + PK_CH < PK_TOP || y > PK_BOT) continue;
+		if (p->type == LF_HEAD) { text(p->x, y + 2, 0.46f, C_DIM, 0, p->label); continue; }
+		bool s = i == pk_sel;
+		u32 bg = p->state ? C_GREEN_D : C_CARD2;
+		rrect(p->x, y, p->w, PK_CH, 12, bg);
+		if (s) rframe(p->x - 1, y - 1, p->w + 2, PK_CH + 2, 13, 2, C_GREEN_L, bg);
+		float tx = p->x + 10;
+		if (p->dot) { circle(tx + 5, y + PK_CH / 2, 6, p->dot); if (p->dot == rgba(0x111111, 255)) circle(tx + 5, y + PK_CH / 2, 6, rgba(0x777777, 0x60)); tx += 16; }
+		text_fit(tx, y + 3.5f, 0.5f, p->state ? C_ON_ACC : C_TEXT, 0, p->x + p->w - tx - 8, p->label);
+	}
+	rect(0, 0, 320, PK_TOP - 1, rgba(P_BG, 0xf4));
+	text(10, 5, 0.58f, C_TEXT, 0, cur_list == &g_hist ? "Sort & filter" : "Sort");
+	button(B_PK_DONE, I_CHECK, "Done", 1);
+	float vis = PK_BOT - PK_TOP;
+	if (pk_content_h > vis) {
+		float th = vis * vis / pk_content_h, ty = PK_TOP + vis * pk_scroll / pk_content_h;
+		rrect(316, ty, 3, th, 1.5f, C_LINE);
+	}
+	rect(0, 214, 320, 26, rgba(P_BG, 0xe0));
+	text(160, 219, 0.42f, C_DIM, C2D_AlignCenter, "Tap a choice   drag to scroll");
+}
+
+static void lfilt_input(u32 down, u32 rep, u32 held, touchPosition tp)
+{
+	int old = pk_sel;
+	if ((rep & KEY_RIGHT) && pk_sel + 1 < pk_n) { pk_sel++; if (pk[pk_sel].type == LF_HEAD && pk_sel + 1 < pk_n) pk_sel++; }
+	if ((rep & KEY_LEFT) && pk_sel > 1) { pk_sel--; if (pk[pk_sel].type == LF_HEAD && pk_sel > 1) pk_sel--; }
+	if (rep & KEY_DOWN) {
+		// first chip of the next line (sections included)
+		float cy = pk[pk_sel].y;
+		for (int i = pk_sel + 1; i < pk_n; i++) if (pk[i].type != LF_HEAD && pk[i].y > cy) { pk_sel = i; break; }
+	}
+	if (rep & KEY_UP) {
+		float cy = pk[pk_sel].y;
+		int best = -1;
+		for (int i = pk_sel - 1; i >= 0; i--) if (pk[i].type != LF_HEAD && pk[i].y < cy) { best = i; break; }
+		if (best >= 0) { float ty = pk[best].y; while (best > 0 && pk[best - 1].type != LF_HEAD && pk[best - 1].y == ty) best--; pk_sel = best; }
+	}
+	if (pk_sel != old) { sfx_play(S_MOVE); pk_keep_visible(); }
+	if (down & KEY_A) lf_activate(pk_sel);
+	if (down & (KEY_B | KEY_L)) { close_lfilt(); return; }
+	if (down & KEY_TOUCH) {
+		if (hit(B_PK_DONE, tp)) { close_lfilt(); return; }
+		pk_touch = tp.py >= PK_TOP && tp.py < PK_BOT;
+		pk_dragged = false;
+		pk_ty0 = tp.py;
+		pk_scroll0 = pk_scroll;
+	} else if ((held & KEY_TOUCH) && pk_touch) {
+		if (fabsf(tp.py - pk_ty0) > 6) pk_dragged = true;
+		if (pk_dragged) { pk_scroll = pk_scroll0 - (tp.py - pk_ty0); pk_clamp(); }
+	}
+	static touchPosition prev;
+	if (!(held & KEY_TOUCH) && pk_touch) {
+		pk_touch = false;
+		if (!pk_dragged) {
+			float cy = prev.py - PK_TOP - 2 + pk_scroll;
+			for (int i = 0; i < pk_n; i++) {
+				PickOpt *p = &pk[i];
+				if (p->type != LF_HEAD && prev.px >= p->x && prev.px < p->x + p->w && cy >= p->y && cy < p->y + PK_CH) { pk_sel = i; lf_activate(i); break; }
+			}
+		}
+	}
+	if (held & KEY_TOUCH) prev = tp;
 }
 
 // ================================================================ ACCOUNT (pairing)
@@ -4224,8 +4610,6 @@ int main(int argc, char **argv)
 	ui_init();
 
 	store_init();
-	// (2.2.8 test builds had "Light" / "Light Blue" as themes 9 and 10: now Light mode + a colour)
-	if (g_set.ui_theme == 9 || g_set.ui_theme == 10) { g_set.light_mode = true; g_set.ui_theme -= 9; }
 	ui_set_light(g_set.light_mode);
 	ui_set_theme(g_set.ui_theme);
 	bool snd = sfx_init();
@@ -4608,6 +4992,7 @@ int main(int argc, char **argv)
 			break;
 		}
 		case M_PICK: pick_input(down, rep, held, tp); break;
+		case M_LFILT: lfilt_input(down, rep, held, tp); break;
 		case M_QUEUE: {
 			int n;
 			dl_lock();
@@ -4708,7 +5093,7 @@ int main(int argc, char **argv)
 			if (down & KEY_DLEFT) ltab = (ltab + 2) % 3;
 			if (t && hit(B_L_TAB, tp)) ltab = tp.px < B_L_TAB.x + B_L_TAB.w / 2 ? (ltab + 2) % 3 : (ltab + 1) % 3;
 			if (tab != ltab) { lsel = 0; ls_off = ls_vel = 0; lv_build(); sfx_play(S_TOGGLE); break; }
-			if ((down & KEY_L) || (t && hit(B_L_SORT, tp))) { lsort = (lsort + 1) % 4; lsel = 0; ls_off = ls_vel = 0; lv_build(); sfx_play(S_TOGGLE); break; }
+			if ((down & KEY_L) || (t && hit(B_L_SORT, tp))) { open_lfilt(); break; }
 			if ((down & KEY_B) || (t && hit(B_L_BACK, tp))) { mode = M_MENU; sfx_play(S_BACK); break; }
 
 			// ---- stylus: drag to scroll, tap to pick (tap the picked one again to open it)
@@ -4758,7 +5143,8 @@ int main(int argc, char **argv)
 					break;
 				}
 				if (e && ((down & KEY_R) || (t && hit(B_H_MARK, tp)))) { shuf_toggle(e); break; }
-				if (t && hit(B_H_SHUF, tp) && shuf_n >= 2) { shuf_install(); break; }
+				list_bar_layout();
+				if (t && shuf_n >= 2 && hit(B_H_SHUF, tp)) { shuf_install(); break; }
 				if (e && ((down & KEY_X) || (t && hit(B_H_DEL, tp)))) {
 					int si = shuf_find(e->hex);
 					if (si >= 0 && del_idx == lv[lsel] && g_time - del_armed < 3) shuf_toggle(e);
@@ -4851,6 +5237,7 @@ int main(int argc, char **argv)
 		case M_FULL: draw_top_full(); break;
 		case M_FILTER: draw_top_filter(); break;
 		case M_PICK: draw_top_pick(); break;
+		case M_LFILT: draw_top_lfilt(); break;
 		case M_QUEUE: draw_top_queue(); break;
 		case M_MENU: draw_top_menu(); break;
 		case M_LIST: draw_top_list(); break;
@@ -4867,6 +5254,7 @@ int main(int argc, char **argv)
 		case M_FULL: draw_bottom_full(); break;
 		case M_FILTER: draw_bottom_filter(); break;
 		case M_PICK: draw_bottom_pick(); break;
+		case M_LFILT: draw_bottom_lfilt(); break;
 		case M_QUEUE: draw_bottom_queue(); break;
 		case M_MENU: draw_bottom_menu(); break;
 		case M_LIST: draw_bottom_list(); break;
@@ -4891,6 +5279,7 @@ int main(int argc, char **argv)
 
 	quitting = true;
 	wd_quit = true;
+	if (cp_th) { threadJoin(cp_th, 2000000000ULL); cp_th = NULL; }   // (stops at the next item)
 	pair_stop();
 	update_exit();
 	LightLock_Lock(&L);

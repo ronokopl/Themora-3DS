@@ -27,13 +27,13 @@ Everything you download shows up straight away in **Anemone3DS**.
 | 🎨 **Find exactly what you want** | Themes, splash screens and badge sets with the same filters as Themezer's website: sort, tags, colours, BGM, custom cursor, sounds, layout types and more. Tap a filter to see all its choices at once, pick several tags together and search every tag (adult tags too when your account shows adult content). |
 | 🪄 **Install in the app** | Tap **Install** and a theme goes straight onto your HOME Menu (with music, without music, or only its music), or a splash becomes your Luma3DS boot splash. No Anemone3DS needed. |
 | 🔀 **Theme shuffle** | Pick 2–10 downloaded themes and install them as a HOME Menu shuffle. |
-| 📂 **Your downloads** | Everything in `/Themes`, `/Splashes` and `/Badges` on your SD card (also what you got with Anemone3DS), in separate tabs, sorted how you like, favorites on top, with each theme's icon and smooth touch scrolling. Each one opens a full details page with its previews, music and sounds. |
+| 📂 **Your downloads** | Everything in `/Themes`, `/Splashes` and `/Badges` on your SD card (also what you got with Anemone3DS), in separate tabs, sorted and filtered (by colour too) how you like, favorites on top, with each theme's icon and smooth touch scrolling. Each one opens a full details page with its previews, music and sounds. |
 | ⬇️ **Download queue** | Pick as many items as you like. They download one after another with a progress bar. |
 | 🎵 **Hear before you install** | Play a theme's **background music** and try its **sound effects** (cursor, opening apps, folders…) before downloading. |
 | 🖼️ **Full-screen preview** | See any theme exactly as it looks on both screens. |
 | ❤️ **Favorites & history** | Save themes for later, and see (or delete) everything you've downloaded. |
 | 🏅 **Badges on your HOME Menu** | *(Experimental)* Put downloaded badge sets directly on your HOME Menu, with an automatic backup. |
-| 🌈 **Make it yours** | 9 colour themes for the app itself, each with a light mode, and 3 styles of UI sounds. |
+| 🌈 **Make it yours** | 10 colour themes for the app itself (including black & white), each with a light mode, and 3 styles of UI sounds. |
 | 🔄 **Updates itself** | Get new versions straight from GitHub inside the app. |
 
 ## 📸 Screenshots

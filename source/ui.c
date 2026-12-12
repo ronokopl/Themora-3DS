@@ -4,7 +4,7 @@
 #include <string.h>
 
 u32 C_BG, C_BG2, C_CARD, C_CARD2, C_LINE, C_TEXT, C_DIM, C_DIM2, C_GREEN, C_GREEN_D, C_GREEN_L,
-	C_PINK, C_PURPLE, C_RED, C_AMBER, C_SHADE, C_WHITE_A;
+	C_PINK, C_PURPLE, C_RED, C_AMBER, C_SHADE, C_WHITE_A, C_ON_ACC;
 float g_time;
 static C2D_TextBuf tb, tbm;    // tbm: scratch buffer for measuring
 
@@ -37,6 +37,8 @@ static const Palette PAL[] = {
 	{ "Gold",      0x14110a, 0x1c180d, 0x221d10, 0x332b17, 0x574a26, 0xd1c49a, 0x958a66, 0xeab308, 0xfde047 },
 	{ "Game Boy",  0x0f1a0f, 0x142214, 0x1a2b1a, 0x243b24, 0x3b5c3b, 0xa8c49a, 0x6f8f65, 0x8bac0f, 0xc4e05a },
 	{ "Midnight",  0x0a0a0f, 0x111118, 0x17171f, 0x22222d, 0x3a3a4a, 0xa5a5b8, 0x70707f, 0x6366f1, 0xa5b4fc },
+	// black and white: white buttons in dark mode, black ones in light mode
+	{ "Mono",      0x0a0a0a, 0x121212, 0x1a1a1a, 0x262626, 0x404040, 0xa3a3a3, 0x737373, 0xf5f5f5, 0xffffff },
 };
 const int UI_THEME_COUNT = sizeof PAL / sizeof PAL[0];
 const char *ui_theme_name(int t) { return PAL[(t % UI_THEME_COUNT + UI_THEME_COUNT) % UI_THEME_COUNT].name; }
@@ -61,7 +63,11 @@ void ui_set_theme(int t)
 	g_ui_theme = t;
 	Palette lp;
 	const Palette *p = &PAL[t];
-	if (light_mode) {
+	bool mono = !strcmp(p->name, "Mono");
+	if (light_mode && mono) {
+		lp = (Palette){ p->name, 0xf5f5f5, 0xe8e8e8, 0xffffff, 0xe6e6e6, 0xd0d0d0, 0x525252, 0x787878, 0x171717, 0x000000 };
+		p = &lp;
+	} else if (light_mode) {
 		// the same colour on light neutrals (a hint of the accent), dark text, a deeper accent so
 		// it reads on white
 		u32 acc = mix_rgb(p->acc, 0x000000, 0.12f);
@@ -90,7 +96,8 @@ void ui_set_theme(int t)
 	C_DIM = rgba(p->dim, 255);
 	C_DIM2 = rgba(p->dim2, 255);
 	C_GREEN = rgba(p->acc, 255);
-	C_GREEN_D = rgba(mix_rgb(p->acc, 0, 0.3f), 255);
+	C_GREEN_D = rgba(mono && !light_mode ? 0xd4d4d4 : mix_rgb(p->acc, 0, 0.3f), 255);
+	C_ON_ACC = rgba(mono && !light_mode ? 0x111111 : 0xffffff, 255);   // text/icons on accent colour
 	C_GREEN_L = rgba(p->accl, 255);
 }
 
@@ -467,7 +474,7 @@ void button(Rect r, int ic, const char *label, int style)
 {
 	float rad = r.h / 2 < 12 ? r.h / 2 : 12;
 	u32 bg = style == 1 ? C_GREEN : style == 4 ? rgba(0x7f1d1d, 255) : C_CARD2;
-	u32 fg = style == 3 ? C_DIM2 : style == 1 || style == 4 ? rgba(0xffffff, 255) : C_TEXT;   // (white on green/red in every theme)
+	u32 fg = style == 3 ? C_DIM2 : style == 1 ? C_ON_ACC : style == 4 ? rgba(0xffffff, 255) : C_TEXT;
 	if (style == 1) rrect2(r.x, r.y, r.w, r.h, rad, rgba(P_ACC_HI, 255), C_GREEN_D);
 	else rrect(r.x, r.y, r.w, r.h, rad, bg);
 	if (style == 2) { rframe(r.x, r.y, r.w, r.h, rad, 1.5f, C_GREEN, rgba(P_GLOW, 255)); fg = C_GREEN_L; }
