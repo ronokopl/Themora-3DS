@@ -171,6 +171,20 @@ void tlog(const char *fmt, ...)
 }
 
 // how many threads the app uses, of how many the 3DS allows it
+static s64 thread_count(s64 *lim)
+{
+	Handle rl;
+	s64 cur = 0;
+	ResourceLimitType t = RESLIMIT_THREAD;
+	if (R_SUCCEEDED(svcGetResourceLimit(&rl, CUR_PROCESS_HANDLE))) {
+		svcGetResourceLimitCurrentValues(&cur, rl, &t, 1);
+		if (lim) svcGetResourceLimitLimitValues(lim, rl, &t, 1);
+		svcCloseHandle(rl);
+	}
+	return cur;
+}
+static s64 g_thr_at_start;
+
 static void log_threads(const char *where)
 {
 	Handle rl;
@@ -181,7 +195,7 @@ static void log_threads(const char *where)
 		svcGetResourceLimitLimitValues(&lim, rl, &t, 1);
 		svcCloseHandle(rl);
 	}
-	tlog("THREADS %s: %lld used of %lld", where, cur, lim);
+	tlog("THREADS %s: %lld used of %lld (%lld already when the app started)", where, cur, lim, g_thr_at_start);
 }
 
 static void tlog_flush(void)
@@ -1131,6 +1145,7 @@ static void worker2(void *arg)
 	char err[128];
 	while (!quitting) {
 		bg_pause_wait();
+		if ((int)arg == 0 && jobs_poll()) continue;   // installs, scan, colour check (jobs.c)
 		// an install reads a big zip: the SD card is all its own until it's done
 		if (theme_install_busy() || badges_busy()) { svcSleepThread(50 * 1000000LL); continue; }
 		wd("loader: idle");
@@ -1150,6 +1165,8 @@ static void worker2(void *arg)
 	}
 	free(b.data);
 }
+
+static void wake_loaders(void) { for (int i = 0; i < NLOAD; i++) LightEvent_Signal(&wake2); }
 
 static void kick(void)
 {
@@ -4394,16 +4411,24 @@ static bool cp_th;   // (runs on the job thread: jobs.c)
 static char (*cp_path)[256];
 static char (*cp_thumb)[300];
 
+// One item per run: between items the loader gets back to the pictures you're waiting for.
+static int cp_i;
+static u64 cp_t0;
 static void colour_thread(void *arg)
 {
 	(void)arg;
-	u64 t0 = osGetTime();
-	for (int i = 0; i < cp_total && !quitting && !jobs_waiting(); i++) {
-		bg_pause_wait();
-		// previews you're looking at go first
-		while (osGetTime() < g_load_busy_at + 500 && !quitting) svcSleepThread(100 * 1000000LL);
-		const char *path = cp_path[i];
-		if (col_get(path) >= 0) { cp_done = i + 1; continue; }
+	if (quitting) { cp_running = false; return; }
+	if (cp_i >= cp_total) {
+		col_save();
+		tlog("COLOURS: %d checked in %d ms", cp_total, (int)(osGetTime() - cp_t0));
+		cp_running = false;
+		return;
+	}
+	// pictures you're looking at go first
+	if (osGetTime() < g_load_busy_at + 500) { jobs_run_after(colour_thread, NULL, 1, 300); return; }
+	int i = cp_i++;
+	const char *path = cp_path[i];
+	if (col_get(path) < 0) {
 		Pixels px = { 0 }, full = { 0 };
 		bool ok = false;
 		char key[300];
@@ -4424,12 +4449,10 @@ static void colour_thread(void *arg)
 		}
 		col_set(path, ok ? col_of(&px) : 0);
 		img_free(&px);
-		cp_done = i + 1;
-		if ((i + 1) % 15 == 0) col_save();
 	}
-	col_save();
-	tlog("COLOURS: %d checked in %d ms", cp_total, (int)(osGetTime() - t0));
-	cp_running = false;
+	cp_done = i + 1;
+	if (cp_done % 15 == 0) col_save();
+	jobs_run_after(colour_thread, NULL, 1, 10);
 }
 
 static void colour_pass_start(void)
@@ -4447,7 +4470,7 @@ static void colour_pass_start(void)
 		n++;
 	}
 	if (!n) return;
-	cp_total = n; cp_done = 0;
+	cp_total = n; cp_done = 0; cp_i = 0; cp_t0 = osGetTime();
 	cp_running = true;
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -4749,6 +4772,7 @@ static void at_dump(const char *name)
 // ================================================================ main
 int main(int argc, char **argv)
 {
+	g_thr_at_start = thread_count(NULL);
 	gfxInitDefault();
 	romfsInit();
 	osSetSpeedupEnable(true);
@@ -4790,7 +4814,7 @@ int main(int argc, char **argv)
 	APT_CheckNew3DS(&n3ds);
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	jobs_init();   // first, so it always gets its thread: installs, scans, colour checks
+	jobs_init(wake_loaders);   // (jobs run on the first picture loader, between pictures)
 	Thread th = threadCreate(worker, NULL, 128 * 1024, prio + 1, 1, false);
 	if (!th) th = threadCreate(worker, NULL, 128 * 1024, prio + 1, -2, false);
 	Thread lth[NLOAD] = { 0 };
@@ -4799,7 +4823,7 @@ int main(int argc, char **argv)
 		if (n3ds) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, 2, false);
 		if (!lth[i]) lth[i] = threadCreate(worker2, (void *)i, 128 * 1024, prio + 1, -2, false);
 	}
-	log_threads("startup");
+	log_threads("after the app's threads");
 	dl_start();
 	update_init(argc > 0 ? argv[0] : NULL);
 
@@ -5452,7 +5476,6 @@ int main(int argc, char **argv)
 	quitting = true;
 	wd_quit = true;
 	for (int i = 0; i < 40 && (cp_running || sc_running); i++) svcSleepThread(50 * 1000000LL);   // (they stop at the next item)
-	jobs_exit();
 	tlog_flush();
 	pair_stop();
 	update_exit();
