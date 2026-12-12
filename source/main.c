@@ -80,6 +80,9 @@ static bool lv_dirty;
 static int imenu;
 static Entry *lv_cur(void);
 static void open_local_detail(const Entry *e, int from);
+static List g_recent;
+static bool want_kb_set;
+static void detail_row_draw(void);
 static void norm_name(const char *s, char *o, size_t cap)
 {
 	size_t k = 0;
@@ -149,6 +152,8 @@ static int fetch_net(NetConn *c, const char *url, const char *post, Buf *b, vola
 static LightLock tlog_lk;
 static u64 pv_asked;     // when the current preview was asked for
 static u64 tlog_t0;
+static void lib_idle_save(void);
+static void lib_touch(void);
 static bool tlog_on;   // only if sdmc:/3ds/Themora/timing_log.txt already exists (debugging), never for normal users
 // Lines collect in memory and are written in one go by tlog_flush() (writer thread, when
 // nothing is loading): writing the file per line slowed the loaders down.
@@ -1387,6 +1392,7 @@ static void worker(void *arg)
 		if (do_meta(conn, &b, err, sizeof err)) continue;
 		LightLock_Unlock(&L);
 		// idle: write the timing log out (only after 2 s with nothing loading)
+		lib_idle_save();
 		if (tlog_len && (osGetTime() > g_load_busy_at + 2000 || tlog_len > sizeof tlog_buf * 3 / 4) && !theme_install_busy()) tlog_flush();
 		LightEvent_WaitTimeout(&wake, 250 * 1000 * 1000LL);
 	}
@@ -1394,7 +1400,7 @@ static void worker(void *arg)
 }
 
 // ================================================================ app state
-enum { M_BROWSE, M_DETAIL, M_FULL, M_FILTER, M_QUEUE, M_MENU, M_LIST, M_ACCOUNT, M_SFX, M_BADGES, M_ABOUT, M_UPDATE, M_PICK, M_LFILT };
+enum { M_BROWSE, M_DETAIL, M_FULL, M_FILTER, M_QUEUE, M_MENU, M_LIST, M_ACCOUNT, M_SFX, M_BADGES, M_ABOUT, M_UPDATE, M_PICK, M_LFILT, M_EXTRAS, M_XLIST, M_ROUL, M_BUG };
 static int mode = M_BROWSE, detail_from = M_BROWSE, menu_from = M_BROWSE;
 static bool logged_in;
 static bool autotest;
@@ -1443,7 +1449,10 @@ static float sfx_last_t = -10;
 static char toast_msg[128];
 static char inst_after[12];   // theme to install as soon as its download finishes
 static bool theme_pending;     // a theme was installed: HOME is blocked until we exit through the power menu
-static int inst_ui;            // install window: 0 hidden, 1 working, 2 installed, 3 failed
+static int inst_ui;
+static bool g_quiet_install;
+static void lib_count(int id);
+enum { CN_DL, CN_INST, CN_SHUF, CN_ROUL, CN_TOTD, CN_SHARE, CN_BUG, CN_VIEW, CN_SEASON, CN_COUNT };            // install window: 0 hidden, 1 working, 2 installed, 3 failed
 static char inst_name[96];
 static char inst_path[256];    // the theme zip, for its icon
 static int inst_kind = K_THEME;
@@ -2327,7 +2336,15 @@ static void poll_install(void)
 	if (theme_pending && aptCheckHomePressRejected())
 		toast(envIsHomebrew() ? "To apply the theme: START > Exit (the console restarts)" : "To apply the theme: START > Exit, then press HOME", C_AMBER);
 	if (theme_install_busy() || (g_tinst.state != TI_DONE && g_tinst.state != TI_FAIL)) return;
+	if (g_quiet_install) {
+		g_quiet_install = false;
+		if (g_tinst.state == TI_DONE) { char m[140]; snprintf(m, sizeof m, "Boot splash: %s", g_tinst.name); toast(m, C_GREEN_L); }
+		g_tinst.state = TI_IDLE;
+		return;
+	}
 	if (g_tinst.state == TI_DONE) {
+		lib_count(CN_INST);
+		if (g_tinst.job == TJ_SHUFFLE) lib_count(CN_SHUF);
 		if (g_tinst.job != TJ_SPLASH) theme_pending = true;
 		snprintf(inst_name, sizeof inst_name, "%s", g_tinst.name);
 		inst_ui = 2;
@@ -2495,9 +2512,7 @@ static void draw_bottom_detail(void)
 	button(B_D_SFX, I_SOUND, det.kind != K_THEME ? "No sounds" : det.sfx ? "Theme sounds" : "No custom SFX",
 	       det.kind == K_THEME && det.sfx ? 0 : 3);
 
-	const char *where = det.kind == K_THEME ? "Install puts it on your HOME Menu right away" :
-	                    det.kind == K_SPLASH ? "Install sets it as your Luma3DS boot splash" : "Saves to /Badges/<set>/ for Anemone3DS";
-	text(160, 178, 0.42f, C_DIM2, C2D_AlignCenter, where);
+	detail_row_draw();
 	rect(0, 214, 320, 26, rgba(P_BG, 0xe0));
 	text(160, 219, 0.42f, C_DIM, C2D_AlignCenter,
 	     det_local() ? G_A " Install  " G_X " Fav  " G_Y " BGM  " G_L " Sounds  " G_R " Full  " G_B " Back"
@@ -3351,7 +3366,7 @@ static void draw_bottom_queue(void)
 }
 
 // ================================================================ MENU
-enum { MI_FAVS, MI_HIST, MI_QUEUE, MI_ACCOUNT, MI_THEME, MI_LIGHT, MI_SOUND, MI_SFX, MI_BGM, MI_BADGES, MI_PATREON, MI_ABOUT, MI_EXIT, MI_COUNT };
+enum { MI_FAVS, MI_HIST, MI_QUEUE, MI_ACCOUNT, MI_THEME, MI_LIGHT, MI_SOUND, MI_SFX, MI_BGM, MI_BADGES, MI_EXTRAS, MI_BUG, MI_PATREON, MI_ABOUT, MI_EXIT, MI_COUNT };
 static Rect B_M_UPD = { 192, 2, 126, 24 };
 static int msel, mscroll;
 static void open_update(void);
@@ -3406,7 +3421,7 @@ static void draw_bottom_menu(void)
 			button(B_M_UPD, I_DOWNLOAD, lab, 1);
 		}
 	}
-	static const int ic[MI_COUNT] = { I_HEART, I_CHECK, I_DOWNLOAD, I_USER, I_STAR, I_STAR, I_SOUND, I_SOUND, I_MUSIC, I_BADGE, I_HEART, I_INFO, I_EXIT };
+	static const int ic[MI_COUNT] = { I_HEART, I_CHECK, I_DOWNLOAD, I_USER, I_STAR, I_STAR, I_SOUND, I_SOUND, I_MUSIC, I_BADGE, I_STAR, I_INFO, I_HEART, I_INFO, I_EXIT };
 	if (msel < mscroll) mscroll = msel;
 	if (msel >= mscroll + MN_VIS) mscroll = msel - MN_VIS + 1;
 	for (int i = mscroll; i < MI_COUNT && i < mscroll + MN_VIS; i++) {
@@ -3426,6 +3441,8 @@ static void draw_bottom_menu(void)
 		case MI_SFX: snprintf(lab, sizeof lab, "UI sounds"); snprintf(val, sizeof val, "%s", g_set.sound_on ? "On" : "Off"); break;
 		case MI_BGM: snprintf(lab, sizeof lab, "Auto-play BGM in details"); snprintf(val, sizeof val, "%s", g_set.autoplay_bgm ? "On" : "Off"); break;
 		case MI_BADGES: snprintf(lab, sizeof lab, "Install badges to HOME Menu"); snprintf(val, sizeof val, "Experimental"); break;
+		case MI_EXTRAS: snprintf(lab, sizeof lab, "Extras"); snprintf(val, sizeof val, "Daily, roulette, sets..."); break;
+		case MI_BUG: snprintf(lab, sizeof lab, "Report a bug"); break;
 		case MI_PATREON: snprintf(lab, sizeof lab, "Support me on Patreon"); snprintf(val, sizeof val, "Thank you!"); break;
 		case MI_ABOUT: snprintf(lab, sizeof lab, "About & GitHub"); snprintf(val, sizeof val, "v" APP_VERSION); break;
 		default: snprintf(lab, sizeof lab, theme_pending ? "Exit & apply theme" : "Exit"); break;
@@ -3450,6 +3467,8 @@ static void set_theme(int t)
 
 static void open_badges(void);
 static void open_about(void);
+static void open_extras(void);
+static void open_bug(void);
 
 static void menu_activate(int i, bool *quit)
 {
@@ -3478,6 +3497,8 @@ static void menu_activate(int i, bool *quit)
 		break;
 	case MI_BGM: g_set.autoplay_bgm = !g_set.autoplay_bgm; sfx_play(S_TOGGLE); settings_save(); break;
 	case MI_BADGES: open_badges(); break;
+	case MI_EXTRAS: open_extras(); break;
+	case MI_BUG: open_bug(); break;
 	case MI_PATREON: open_about_link(1); break;
 	case MI_ABOUT: open_about(); break;
 	default: *quit = true; break;
@@ -3757,6 +3778,12 @@ static void draw_bottom_update(void)
 		text(160, 132, 0.4f, C_DIM, C2D_AlignCenter, m);
 		if (st == UP_DOWNLOADING) button(B_U_ALT, I_X, "Cancel", 0);
 		else text(160, 200, 0.42f, C_AMBER, C2D_AlignCenter, "Don't turn off your 3DS");
+	} else if (st == UP_AVAILABLE && (theme_pending || theme_install_busy() || badges_busy())) {
+		// an installed theme only takes effect when the app closes through the power menu;
+		// updating (which restarts the app) first would lose that
+		button(B_U_MAIN, I_X, "Apply your theme first", 3);
+		text_wrap(14, 200, 0.4f, C_AMBER, 292, 2, theme_pending ? "A theme is waiting to be applied. Exit (START) to apply it, then update."
+		                                                       : "An install is running. Update when it's done.");
 	} else if (st == UP_AVAILABLE) {
 		button(B_U_MAIN, I_DOWNLOAD, "Download & install", 1);
 	} else if (st == UP_DONE) {
@@ -3782,7 +3809,10 @@ static bool update_input(u32 down, touchPosition tp)
 		return false;
 	}
 	if (st == UP_DOWNLOADING && ((down & KEY_A) || (t && hit(B_U_ALT, tp)))) { update_cancel(); sfx_play(S_BACK); }
-	else if (st == UP_AVAILABLE && ((down & KEY_A) || (t && hit(B_U_MAIN, tp)))) { update_install(); sfx_play(S_SELECT); }
+	else if (st == UP_AVAILABLE && ((down & KEY_A) || (t && hit(B_U_MAIN, tp)))) {
+		if (theme_pending || theme_install_busy() || badges_busy()) { toast("Apply your theme first (START > Exit), then update", C_AMBER); sfx_play(S_ERROR); }
+		else { update_install(); sfx_play(S_SELECT); }
+	}
 	else if (st == UP_DONE && ((down & KEY_A) || (t && hit(B_U_MAIN, tp)))) { sfx_play(S_SELECT); update_relaunch_on_exit(); return true; }
 	else if (!update_busy() && (st == UP_ERROR || st == UP_LATEST) && ((down & KEY_A) || (t && hit(B_U_ALT, tp)))) { update_check(); sfx_play(S_SELECT); }
 	return false;
@@ -3802,7 +3832,10 @@ static Rect B_L_OPEN = { 10, 206, 146, 30 }, B_L_DEL = { 164, 206, 146, 30 };
 
 // The list as shown: filtered by type tab, sorted. lsel/lscroll index lv[].
 static const char *LTAB_NAME[3] = { "Themes", "Splashes", "Badges" };
-static const char *LSORT_NAME[4] = { "Newest", "Oldest", "Name A-Z", "Creator" };
+static const char *LSORT_NAME[5] = { "Newest", "Oldest", "Name A-Z", "Creator", "Your rating" };
+static int lftag;   // Downloaded: only items with this tag of yours (0 = any)
+static int lib_rating(int k, const char *hex);
+static u16 lib_tags(int k, const char *hex);
 static int ltab, lsort;
 static int lfcol, lfsrc;   // Downloaded filters: colour (COLOR_LABEL index, 0 = any), 0 all / 1 got in Themora / 2 other SD files
 static const char *LSRC_NAME[3] = { "All", "Got with Themora", "Other SD files" };
@@ -3823,6 +3856,7 @@ static int lv_cmp(const void *a, const void *b)
 	int r = 0;
 	if (lsort == 2) r = strcasecmp(x->name, y->name);
 	else if (lsort == 3) { r = strcasecmp(x->creator, y->creator); if (!r) r = strcasecmp(x->name, y->name); }
+	else if (lsort == 4) r = lib_rating(y->kind, y->hex) - lib_rating(x->kind, x->hex);
 	if (!r) r = x->time < y->time ? 1 : x->time > y->time ? -1 : 0;   // newest first
 	if (lsort == 1) r = -r;
 	return r;
@@ -3849,6 +3883,7 @@ static void lv_build(void)
 		const Entry *e = &cur_list->e[i];
 		if (fs && (e->hex[0] == '~') != (fs == 2)) continue;
 		if (fc && col_get(e->path) != fc) continue;
+		if (hist && lftag && !((lib_tags(e->kind, e->hex) >> (lftag - 1)) & 1)) continue;
 		lv[lv_n++] = i;
 	}
 	qsort(lv, lv_n, sizeof lv[0], lv_cmp);
@@ -4254,7 +4289,7 @@ static void list_delete(int i)
 	}
 	del_idx = -1;
 	list_remove(cur_list, i);
-	list_save(cur_list);
+	if (cur_list == &g_recent) lib_touch(); else list_save(cur_list);
 	if (lsel >= cur_list->n && lsel) lsel--;
 	sfx_play(S_BACK);
 }
@@ -4263,7 +4298,7 @@ static void draw_top_list(void)
 {
 	background(400, 240);
 	bool hist = cur_list == &g_hist;
-	top_header(hist ? "Downloaded" : "Favorites");
+	top_header(hist ? "Downloaded" : cur_list == &g_recent ? "Recently viewed" : "Favorites");
 	if (!lv_n && cur_list->n && hist && (lfcol || lfsrc)) {
 		text(200, 124, 0.55f, C_TEXT, C2D_AlignCenter, cp_running ? "Checking colours..." : "Nothing matches the filter");
 		text(200, 146, 0.45f, C_DIM, C2D_AlignCenter, "Change it with " G_L " or the Filtered button.");
@@ -4481,7 +4516,9 @@ static void colour_pass_start(void)
 	if (!cp_th) cp_running = false;
 }
 
-enum { LF_HEAD = 100, LF_SORT, LF_COL, LF_SRC };
+enum { LF_HEAD = 100, LF_SORT, LF_COL, LF_SRC, LF_TAG };
+static const char *const TAG_NAME_FWD[] = { "Cute", "Dark", "Anime", "Games", "Minimal", "Nature", "Cozy", "Retro", "Pixel art", "Seasonal", "Colourful", "Music" };
+#define NTAGS_FWD 12
 #define LF_HEAD_H 20
 
 static void lf_build(void)
@@ -4491,7 +4528,7 @@ static void lf_build(void)
 	PickOpt *o;
 #define ADD(t, i, st, ...) do { if (pk_n < PK_MAX) { o = &pk[pk_n++]; memset(o, 0, sizeof *o); o->type = t; o->idx = i; o->state = st; snprintf(o->label, sizeof o->label, __VA_ARGS__); } } while (0)
 	ADD(LF_HEAD, 0, 0, "Sort by");
-	for (int i = 0; i < 4; i++) ADD(LF_SORT, i, lsort == i, "%s", LSORT_NAME[i]);
+	for (int i = 0; i < (hist ? 5 : 4); i++) ADD(LF_SORT, i, lsort == i, "%s", LSORT_NAME[i]);
 	if (hist) {
 		ADD(LF_HEAD, 0, 0, "Colour");
 		for (int i = 0; i < NCOLORS; i++) {
@@ -4500,6 +4537,9 @@ static void lf_build(void)
 		}
 		ADD(LF_HEAD, 0, 0, "Show");
 		for (int i = 0; i < 3; i++) ADD(LF_SRC, i, lfsrc == i, "%s", LSRC_NAME[i]);
+		ADD(LF_HEAD, 0, 0, "Your tags");
+		ADD(LF_TAG, 0, lftag == 0, "Any");
+		for (int i = 0; i < NTAGS_FWD; i++) ADD(LF_TAG, i + 1, lftag == i + 1, "%s", TAG_NAME_FWD[i]);
 	}
 #undef ADD
 	float x = 6, y = 0;
@@ -4547,6 +4587,7 @@ static void lf_activate(int i)
 	if (p->type == LF_SORT) lsort = p->idx;
 	else if (p->type == LF_SRC) lfsrc = p->idx;
 	else if (p->type == LF_COL) { lfcol = p->idx; if (lfcol) colour_pass_start(); }
+	else if (p->type == LF_TAG) { lftag = p->idx; lv_dirty = true; }
 	else return;
 	lv_dirty = true;
 	sfx_play(S_TOGGLE);
@@ -4770,6 +4811,8 @@ static void at_dump(const char *name)
 }
 
 // ================================================================ main
+#include "extras.inc"
+
 int main(int argc, char **argv)
 {
 	g_thr_at_start = thread_count(NULL);
@@ -4784,6 +4827,7 @@ int main(int argc, char **argv)
 	ui_init();
 
 	store_init();
+	lib_load();
 	ui_set_light(g_set.light_mode);
 	ui_set_theme(g_set.ui_theme);
 	bool snd = sfx_init();
@@ -5034,6 +5078,10 @@ int main(int argc, char **argv)
 			}
 		}
 		if (input_install_overlay(down, tp, &quit) || input_install_menu(down, tp)) down = rep = 0;
+		extras_tick();
+		if (mode == M_DETAIL && xqr_on) { if (down & (KEY_B | KEY_A | KEY_TOUCH)) { xqr_on = false; sfx_play(S_BACK); } down = rep = 0; }
+		if (mode == M_DETAIL && tags_input(down, tp)) down = rep = 0;
+		if (mode != M_DETAIL) xtag_on = xqr_on = false;
 		if (down & KEY_START) {
 			if (mode == M_MENU) quit = true;
 			else if (mode != M_ACCOUNT && !(mode == M_BADGES && badges_busy())) { menu_from = mode == M_FULL ? M_DETAIL : mode; mode = M_MENU; sfx_play(S_OPEN); }
@@ -5089,6 +5137,12 @@ int main(int argc, char **argv)
 		}
 		case M_DETAIL: {
 			bool ready = !det_loading && det.dl[0];
+			{
+				static char rv_hex[12];
+				static int rv_kind = -1;
+				if (ready && (strcmp(rv_hex, det.hex) || rv_kind != det.kind)) { snprintf(rv_hex, sizeof rv_hex, "%s", det.hex); rv_kind = det.kind; recent_add(&det); }
+			}
+			if (ready && detail_row_input(down, tp)) down &= ~KEY_TOUCH;
 			if (down & KEY_B) { mode = detail_from; sfx_play(S_BACK); if (bgm_state) stop_bgm(); }
 			if (mode != M_DETAIL && sfx_state) { tsfx_clear(); sfx_state = 0; sfx_hex[0] = 0; }
 			else {
@@ -5245,6 +5299,9 @@ int main(int argc, char **argv)
 		}
 		case M_BADGES: badges_input(down, tp); break;
 		case M_UPDATE: if (update_input(down, tp)) quit = true; break;
+		case M_EXTRAS: case M_XLIST: extras_input(down, rep, tp); break;
+		case M_ROUL: roulette_input(down, tp); break;
+		case M_BUG: bug_input(down, tp); break;
 		case M_ABOUT:
 			if ((down & KEY_B) || ((down & KEY_TOUCH) && hit(B_AB_BACK, tp))) { mode = M_MENU; sfx_play(S_BACK); }
 			else if ((down & KEY_A) || ((down & KEY_TOUCH) && hit(B_AB_WEB, tp))) {
@@ -5324,6 +5381,8 @@ int main(int argc, char **argv)
 				if (e && ((down & KEY_R) || (t && hit(B_H_MARK, tp)))) { shuf_toggle(e); break; }
 				list_bar_layout();
 				if (t && shuf_n >= 2 && hit(B_H_SHUF, tp)) { shuf_install(); break; }
+				if ((down & KEY_ZR) && shuf_n >= 2) { want_kb_set = true; break; }
+				if ((down & KEY_ZR)) { toast("Pick 2+ themes with R, then ZR saves them as a shuffle set", C_AMBER); break; }
 				if (e && ((down & KEY_X) || (t && hit(B_H_DEL, tp)))) {
 					int si = shuf_find(e->hex);
 					if (si >= 0 && del_idx == lv[lsel] && g_time - del_armed < 3) shuf_toggle(e);
@@ -5442,6 +5501,9 @@ int main(int argc, char **argv)
 		case M_BADGES: draw_top_badges(); break;
 		case M_ABOUT: draw_top_about(); break;
 		case M_UPDATE: draw_top_update(); break;
+		case M_EXTRAS: case M_XLIST: draw_top_extras(); break;
+		case M_ROUL: draw_top_roulette(); break;
+		case M_BUG: draw_top_bug(); break;
 		default: draw_top_browse(); break;
 		}
 		C2D_SceneBegin(bot);
@@ -5459,8 +5521,12 @@ int main(int argc, char **argv)
 		case M_BADGES: draw_bottom_badges(); break;
 		case M_ABOUT: draw_bottom_about(); break;
 		case M_UPDATE: draw_bottom_update(); break;
+		case M_EXTRAS: case M_XLIST: draw_bottom_extras(); break;
+		case M_ROUL: draw_bottom_roulette(); break;
+		case M_BUG: draw_bottom_bug(); break;
 		default: draw_bottom_browse(); break;
 		}
+		if (mode == M_DETAIL) { tags_draw(); share_draw(); }
 		draw_install_menu();
 		draw_install_overlay();
 		wd("main: frame end");
@@ -5477,6 +5543,7 @@ int main(int argc, char **argv)
 	wd_quit = true;
 	for (int i = 0; i < 40 && (cp_running || sc_running); i++) svcSleepThread(50 * 1000000LL);   // (they stop at the next item)
 	tlog_flush();
+	lib_flush();
 	pair_stop();
 	update_exit();
 	LightLock_Lock(&L);
