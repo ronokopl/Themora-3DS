@@ -1134,6 +1134,7 @@ static void roulette_input(u32 down, touchPosition tp)
 // site items: Follow, Share, More like this. Your own (opened from Downloaded): Tags, Rating, More.
 static Rect B_DX1 = { 10, 176, 96, 30 }, B_DX2 = { 112, 176, 96, 30 }, B_DX3 = { 214, 176, 96, 30 };
 static bool xtag_on;
+static void detail_focus_draw(void);
 static Rect B_XT_DONE = { 236, 2, 82, 24 };
 
 static void detail_row_draw(void)
@@ -1155,6 +1156,7 @@ static void detail_row_draw(void)
 		button(B_DX2, I_LINK, "Share", det.hex[0] == '~' ? 3 : 0);
 	}
 	button(B_DX3, I_SEARCH, "More like", 0);
+	detail_focus_draw();
 }
 
 // tag picker (bottom screen over the details page): presets, your own tags, "+ New tag"
@@ -1178,6 +1180,13 @@ static void tags_draw(void)
 	text(10, 5, 0.56f, C_TEXT, 0, "Your tags");
 	button(B_XT_DONE, I_CHECK, "Done", 1);
 	u64 tg = lib_tags(det.kind, det.hex);
+	{
+		int on = 0;
+		for (int i = 0; i < 64; i++) on += (tg >> i) & 1;
+		char m[32];
+		snprintf(m, sizeof m, on ? "%d on" : "none on", on);
+		text(118, 7, 0.46f, on ? C_GREEN_L : C_DIM, 0, m);
+	}
 	int n = tag_total() + 1;
 	int rows = (n + TG_COLS - 1) / TG_COLS;
 	for (int i = 0; i < n; i++) {
@@ -1187,12 +1196,21 @@ static void tags_draw(void)
 		bool add = i == n - 1, s = i == tg_sel;
 		int bit = add ? -1 : tag_bit_at(i);
 		bool on = bit >= 0 && ((tg >> bit) & 1);
-		rrect(x, y, 96, 30, 12, add ? C_CARD : on ? C_GREEN_D : C_CARD2);
-		if (s) rframe(x, y, 96, 30, 12, 1.5f, C_GREEN_L, rgba(P_GLOW, 255));
+		// on = filled with the accent colour and a tick; off = plain card
+		if (on) rrect2(x, y, 96, 30, 12, rgba(P_ACC_HI, 255), C_GREEN);
+		else rrect(x, y, 96, 30, 12, add ? C_CARD : C_CARD2);
+		if (s) {
+			float p = 0.5f + 0.5f * sinf(g_time * 6);
+			rframe(x - 3, y - 3, 102, 36, 15, 2.5f, C_TEXT, 0);                 // (outline only: the tag stays visible)
+			rframe(x - 5, y - 5, 106, 40, 17, 1.2f, rgba(P_ACC_HI, (u8)(70 + 120 * p)), 0);
+		}
 		const char *lab = add ? "+ New tag" : tag_label(bit);
+		float lw = on ? 74 : 88;
 		float w = text_w(0.46f, lab);
-		if (w > 88) w = 88;
-		text_fit(x + 48 - w / 2, y + 6, 0.46f, add ? C_GREEN_L : on ? C_ON_ACC : bit >= 32 ? C_AMBER : C_TEXT, 0, 88, lab);
+		if (w > lw) w = lw;
+		float tx = on ? x + 20 + (lw - w) / 2 : x + 48 - w / 2;
+		if (on) icon(I_CHECK, x + 13, y + 15, 11, C_ON_ACC);
+		text_fit(tx, y + 6, 0.46f, add ? C_GREEN_L : on ? C_ON_ACC : bit >= 32 ? C_AMBER : C_TEXT, 0, lw, lab);
 	}
 	if (rows > TG_ROWS) {
 		float th = TG_ROWS * TG_STEP * TG_ROWS / (float)rows, ty = TG_TOP + (TG_ROWS * TG_STEP - th) * tg_scroll / (float)(rows - TG_ROWS);
@@ -1241,11 +1259,11 @@ static void ctag_keyboard(void)
 	sfx_play(S_DONE);
 }
 
-static bool tags_input(u32 down, touchPosition tp)
+static bool tags_input(u32 down, u32 rep, touchPosition tp)
 {
 	if (!xtag_on) return false;
 	int n = tag_total() + 1;
-	u32 rep = hidKeysDownRepeat(), held = hidKeysHeld();
+	u32 held = hidKeysHeld();
 	if ((down & KEY_B) || ((down & KEY_TOUCH) && hit(B_XT_DONE, tp))) { xtag_on = false; sfx_play(S_BACK); return true; }
 	int old = tg_sel;
 	if ((rep & KEY_RIGHT) && tg_sel + 1 < n) tg_sel++;
@@ -1288,6 +1306,84 @@ static bool tags_input(u32 down, touchPosition tp)
 		}
 	}
 	return true;
+}
+
+// ---- D-pad / circle pad focus on the details page buttons. A presses the focused button
+// (the top-left one keeps A's usual job: Get / Install). The ring shows once you use the D-pad.
+static int df_r, df_c;
+static bool df_vis;
+static char df_hex[12];
+
+// the buttons of row r (only the ones on screen); returns how many
+static int df_row(int r, Rect *out)
+{
+	int n = 0;
+	bool local = det_local();
+	switch (r) {
+	case 0:
+		if (!local && B_D_DL.w > 0) out[n++] = B_D_DL;
+		if (det.kind != K_BADGE) out[n++] = B_D_INST;
+		break;
+	case 1: out[n++] = B_D_FAV; out[n++] = B_D_BGM; break;
+	case 2: out[n++] = B_D_FULL; out[n++] = B_D_SFX; break;
+	default: out[n++] = B_DX1; out[n++] = B_DX2; out[n++] = B_DX3; break;
+	}
+	return n;
+}
+
+// (main loop, details page) turns D-pad moves into focus and A on a focused button into its tap
+static void detail_focus_input(u32 *down, u32 rep, touchPosition *tp)
+{
+	if (strcmp(df_hex, det.hex)) { snprintf(df_hex, sizeof df_hex, "%s", det.hex); df_r = df_c = 0; df_vis = false; }
+	if (*down & KEY_TOUCH) { df_vis = false; return; }
+	Rect row[3];
+	int n = df_row(df_r, row);
+	if (!n) { df_r = 1; n = df_row(df_r, row); }
+	int or_ = df_r, oc = df_c;
+	if (rep & (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT)) {
+		if (!df_vis) df_vis = true;                     // (first press just shows where you are)
+		else {
+			if ((rep & KEY_RIGHT) && df_c + 1 < n) df_c++;
+			if ((rep & KEY_LEFT) && df_c > 0) df_c--;
+			int nr = df_r + ((rep & KEY_DOWN) ? 1 : (rep & KEY_UP) ? -1 : 0);
+			if (nr != df_r && nr >= 0 && nr <= 3) {
+				Rect r2[3];
+				int n2 = df_row(nr, r2);
+				if (!n2 && nr == 0) n2 = 0;
+				if (n2) {
+					// keep about the same horizontal spot
+					float cx = row[df_c < n ? df_c : n - 1].x + row[df_c < n ? df_c : n - 1].w / 2;
+					int best = 0;
+					for (int i = 1; i < n2; i++)
+						if (fabsf(r2[i].x + r2[i].w / 2 - cx) < fabsf(r2[best].x + r2[best].w / 2 - cx)) best = i;
+					df_r = nr; df_c = best;
+				}
+			}
+		}
+		if (df_r != or_ || df_c != oc || df_vis) sfx_play(S_MOVE);
+	}
+	n = df_row(df_r, row);
+	if (df_c >= n) df_c = n ? n - 1 : 0;
+	// A on anything but the first button: press that button (same as tapping it)
+	if ((*down & KEY_A) && df_vis && n && !(df_r == 0 && df_c == 0)) {
+		Rect b = row[df_c];
+		*down = (*down & ~KEY_A) | KEY_TOUCH;
+		tp->px = (u16)(b.x + b.w / 2);
+		tp->py = (u16)(b.y + b.h / 2);
+		df_vis = true;
+	}
+}
+
+static void detail_focus_draw(void)
+{
+	if (!df_vis || xtag_on || xqr_on) return;
+	Rect row[3];
+	int n = df_row(df_r, row);
+	if (!n) return;
+	Rect b = row[df_c < n ? df_c : n - 1];
+	float p = 0.5f + 0.5f * sinf(g_time * 6);
+	rframe(b.x - 3, b.y - 3, b.w + 6, b.h + 6, 14, 2.5f, C_TEXT, 0);
+	rframe(b.x - 5, b.y - 5, b.w + 10, b.h + 10, 16, 1.5f, rgba(P_ACC_HI, (u8)(80 + 120 * p)), 0);
 }
 
 // true if it used the tap

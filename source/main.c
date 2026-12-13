@@ -83,6 +83,7 @@ static void open_local_detail(const Entry *e, int from);
 static List g_recent;
 static bool want_kb_set;
 static void detail_row_draw(void);
+static void detail_focus_input(u32 *down, u32 rep, touchPosition *tp);
 static void norm_name(const char *s, char *o, size_t cap)
 {
 	size_t k = 0;
@@ -5148,7 +5149,7 @@ int main(int argc, char **argv)
 		if (input_install_overlay(down, tp, &quit) || input_install_menu(down, tp)) down = rep = 0;
 		extras_tick();
 		if (mode == M_DETAIL && xqr_on) { if (down & (KEY_B | KEY_A | KEY_TOUCH)) { xqr_on = false; sfx_play(S_BACK); } down = rep = 0; }
-		if (mode == M_DETAIL && tags_input(down, tp)) down = rep = 0;
+		if (mode == M_DETAIL && tags_input(down, rep, tp)) down = rep = 0;
 		if (mode != M_DETAIL) xtag_on = xqr_on = false;
 		if (down & KEY_START) {
 			if (mode == M_MENU) quit = true;
@@ -5210,6 +5211,7 @@ int main(int argc, char **argv)
 				static int rv_kind = -1;
 				if (ready && (strcmp(rv_hex, det.hex) || rv_kind != det.kind)) { snprintf(rv_hex, sizeof rv_hex, "%s", det.hex); rv_kind = det.kind; recent_add(&det); }
 			}
+			if (ready) detail_focus_input(&down, rep, &tp);
 			if (ready && detail_row_input(down, tp)) down &= ~KEY_TOUCH;
 			if (down & KEY_B) { mode = detail_from; sfx_play(S_BACK); if (bgm_state) stop_bgm(); }
 			if (mode != M_DETAIL && sfx_state) { tsfx_clear(); sfx_state = 0; sfx_hex[0] = 0; }
