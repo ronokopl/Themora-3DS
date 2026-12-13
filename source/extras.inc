@@ -1205,11 +1205,11 @@ static void tags_draw(void)
 			rframe(x - 5, y - 5, 106, 40, 17, 1.2f, rgba(P_ACC_HI, (u8)(70 + 120 * p)), 0);
 		}
 		const char *lab = add ? "+ New tag" : tag_label(bit);
-		float lw = on ? 74 : 88;
+		float lw = on ? 64 : 88;   // (room for the tick on both sides, so the name stays centred)
 		float w = text_w(0.46f, lab);
 		if (w > lw) w = lw;
-		float tx = on ? x + 20 + (lw - w) / 2 : x + 48 - w / 2;
-		if (on) icon(I_CHECK, x + 13, y + 15, 11, C_ON_ACC);
+		float tx = x + 48 - w / 2;
+		if (on) icon(I_CHECK, x + 11, y + 15, 10, C_ON_ACC);
 		text_fit(tx, y + 6, 0.46f, add ? C_GREEN_L : on ? C_ON_ACC : bit >= 32 ? C_AMBER : C_TEXT, 0, lw, lab);
 	}
 	if (rows > TG_ROWS) {

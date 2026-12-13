@@ -110,7 +110,7 @@ It checks GitHub when it starts and tells you when a new version is out. No FTP 
 
 | Button | Browsing | Details page |
 |:---:|---|---|
-| **D-pad / touch** | Move around | Use the buttons |
+| **D-pad / Circle Pad / touch** | Move around | Move between the buttons (**A** presses the one in the ring) |
 | **A** | Open details | Download |
 | **B** | Filters (Theme Plaza: sort) | Back |
 | **X** | Favorite | Favorite |
